@@ -1,0 +1,12 @@
+# Build binaries
+windiag.exe
+windiag_gui.exe
+
+# Object files
+*.obj
+src/*.obj
+
+# Report and logs
+windiag_report.txt
+*.log
+*.tmp
