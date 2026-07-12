@@ -37,6 +37,9 @@ The GUI front end (`windiag_gui.exe`) features a custom, high-fidelity dark-mode
 *   **Crash History Persistence (`wd_history.c`):**
     *   Remembers crash addresses, exception codes, and call stacks across sessions.
     *   On subsequent debugs of the same executable, it logs previous crashes and suggests breakpoint locations.
+*   **Active Software Breakpoint Manager (`wd_debug.c`):**
+    *   Allows setting up to 32 active software breakpoints (`INT3` / `0xCC` instruction patching) at target memory addresses.
+    *   Handles instruction byte restoration, single-stepping over breakpoints, and cleanup on exit.
 
 ---
 
@@ -115,3 +118,19 @@ Run `windiag_gui.exe` to launch the vintage monitor layout:
     *   **Launch EXE:** Select a file to launch under the debugger.
     *   **Check File (F3):** Perform a static compatibility check on a file.
     *   **API Hook Scan:** Scan the active process for any API hooks/patches.
+
+---
+
+### 🕹️ Interactive Debugger Commands (CLI & GUI)
+
+When actively debugging or monitoring a process (after attaching or launching), you can control the debugger using the following commands in the CLI input or GUI event terminal:
+
+| Command | Action | Example |
+| :--- | :--- | :--- |
+| `b <address>` | Add software breakpoint at the hexadecimal address | `b 00401234` |
+| `d <address>` | Delete/remove breakpoint at the hexadecimal address | `d 00401234` |
+| `u <address> [count]` | Unassemble (disassemble) instructions at address | `u 00401234 5` |
+| `g` | Resume execution ("Go") | `g` |
+| `s` | Step a single instruction | `s` |
+| `q` | Quit monitoring and detach | `q` |
+
