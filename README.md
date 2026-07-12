@@ -34,6 +34,9 @@ The GUI front end (`windiag_gui.exe`) features a custom, high-fidelity dark-mode
     *   Detects code patching (e.g., debug-inserted `INT3` breakpoints or suspicious NOP sleds).
 *   **Thread-Safe Event Logger (`wd_events.c`):** Uses a high-performance, lock-free ring buffer to forward real-time debug events from background monitor threads straight to the GUI thread.
 *   **Win32 Debug Loop (`wd_debug.c`):** Attaches to running PIDs, attaches by process name, or launches new executables to capture standard debug events and exception crashes.
+*   **Crash History Persistence (`wd_history.c`):**
+    *   Remembers crash addresses, exception codes, and call stacks across sessions.
+    *   On subsequent debugs of the same executable, it logs previous crashes and suggests breakpoint locations.
 
 ---
 
