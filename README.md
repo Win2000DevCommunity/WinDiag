@@ -217,6 +217,80 @@ Builds are clean under standard compiler configurations (MSVC `/Od /Oy- /Zi` and
 
 ---
 
+## 🔍 Practical Debugging Cookbook: Resolving Common Crashes
+
+WINDIAG helps you translate raw assembly and register states into concrete source-code bug fixes. Here is how to handle the most common crash patterns:
+
+### Scenario 1: Wild Pointer / NULL Pointer Dereference (`0xC0000005`)
+*   **What you see in the log:**
+    ```text
+    EXCEPTION  0xC0000005  ACCESS_VIOLATION
+    Diagnosis : NULL pointer dereference (or Near-NULL dereference)
+    Faulting Instruction:
+      0x00401234  8B 01                     mov eax, dword ptr [ecx]
+    Registers:
+      ECX=00000000 (or near-zero like 00000004)
+    ```
+*   **The Assembly Meaning:** The CPU was trying to read (`mov`) 4 bytes from the address stored in `ECX` and place it into `EAX`. Because `ECX` is `0`, this is a read access violation.
+*   **How to Fix the Code:** Locate the source line (either resolved by `-srcpath` or from the stack walk). Find the variable corresponding to `ecx`. It was not initialized before use, or a function returned a `NULL` pointer that you forgot to validate. Add a guard check:
+    ```c
+    if (my_pointer == NULL) {
+        /* handle error */
+        return;
+    }
+    ```
+
+### Scenario 2: Memory Corruptions / Bad API Calls
+*   **What you see in the log:**
+    ```text
+    EXCEPTION  0xC0000005  ACCESS_VIOLATION
+    Diagnosis : kernel-range address from user mode (wild pointer)
+    Faulting Instruction:
+      0x7741DFF9  89 17                     mov dword ptr [edi], edx
+    Registers:
+      EDI=DEAD0000
+    ```
+*   **The Assembly Meaning:** The CPU was attempting to write (`mov`) the contents of `EDX` into the memory address stored in `EDI`. Since `EDI` is `0xDEAD0000` (which is outside valid user-mode boundaries), the OS terminated it.
+*   **How to Fix the Code:** This is a classic "bad call" where a bad parameter was passed to a string copy or buffer manipulation function (like `strcpy`). Find the user code caller frame in the stack trace. Check the pointer argument you are passing to that system function and ensure it points to a valid, allocated memory block.
+
+### Scenario 3: Stack Buffer Overrun / Stack Smash
+*   **What you see in the log:**
+    ```text
+    Diagnosis : Kernel-range address accessed in user mode
+    WARNING: EIP is within the stack region — strong indicator of stack buffer overflow!
+    Call Stack:
+      ... EBP misaligned — stack may be corrupt, stopping walk
+    ```
+*   **The Assembly Meaning:** A local array/buffer allocated on the stack was written to beyond its bounds, overwriting the saved frame pointer (`EBP`) and function return address. When the function tried to return, execution jumped to a corrupt stack location.
+*   **How to Fix the Code:** Find the function shown just before the stack walk failed. Inspect its local stack buffers (e.g. `char buffer[128]`). Ensure you are using bounded functions. Replace dangerous functions with safe equivalents:
+    ```c
+    /* AVOID: */
+    strcpy(buf, input);
+    /* USE: */
+    strncpy(buf, input, sizeof(buf) - 1);
+    buf[sizeof(buf) - 1] = '\0';
+    ```
+
+### Scenario 4: Integer Division by Zero (`0xC0000094`)
+*   **What you see in the log:**
+    ```text
+    EXCEPTION  0xC0000094  INTEGER_DIVIDE_BY_ZERO
+    Faulting Instruction:
+      0x00401250  F7 F9                     idiv ecx
+    Registers:
+      ECX=00000000
+    ```
+*   **The Assembly Meaning:** The `idiv` instruction divides the accumulator registers by the divisor register (`ECX`). Division by zero is a hardware exception.
+*   **How to Fix the Code:** Find the division (`/`) or modulo (`%`) operation at the highlighted source line. Add a conditional check to ensure the divisor is non-zero:
+    ```c
+    if (divisor == 0) {
+        /* handle division by zero */
+        return 0;
+    }
+    ```
+
+---
+
 ## ⚖️ How WINDIAG Compares to Legacy and Modern Tools
 
 WINDIAG offers a unique value proposition, especially for developers working in retro-computing, legacy software maintenance, or security research. Below is a comparison of WINDIAG against official Microsoft and third-party tools:
