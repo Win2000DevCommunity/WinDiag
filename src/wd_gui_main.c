@@ -13,6 +13,8 @@
 #include "../include/wd_events.h"
 #include "../include/wd_debug.h"
 #include "../include/wd_compat.h"
+#include "../include/wd_deepsnap.h"
+#include "../include/wd_analyze.h"
 #include "wd_disasm.h"
 
 /* ═══ Process list (GUI-local, distinct from the debug target) ═════════ */
@@ -72,6 +74,7 @@ static HWND g_hDebugPanel  = NULL;
 static HWND g_hChkVerbose = NULL;
 static HWND g_hChkEvtLog  = NULL;
 static HWND g_hChkFirstChance = NULL;
+static HWND g_hChkDeepSnap = NULL;
 static HWND g_hSearchLabel = NULL;
 static HWND g_hSearchEdit  = NULL;
 static HWND g_hCmdLabel   = NULL;
@@ -606,6 +609,8 @@ static void do_layout(void)
         if (g_hChkEvtLog)  MoveWindow(g_hChkEvtLog,  chkX, by + 2, 85, 22, TRUE);
         chkX += 90;
         if (g_hChkFirstChance) MoveWindow(g_hChkFirstChance, chkX, by + 2, 115, 22, TRUE);
+        chkX += 120;
+        if (g_hChkDeepSnap) MoveWindow(g_hChkDeepSnap, chkX, by + 2, 110, 22, TRUE);
     }
 
     lx = PANEL_PAD; ly = TOOLBAR_H + PANEL_PAD;
@@ -1245,8 +1250,40 @@ static void execute_gui_command(const char *cmd)
         } else {
             wd_push_event(EVT_WARN, "Invalid address.");
         }
+    } else if (strcmp(line, "!analyze") == 0 ||
+               strcmp(line, "!analyze -v") == 0 ||
+               strcmp(line, "!analyze --deep") == 0) {
+        if (wd_appState == APP_RUNNING) {
+            int vb   = (strstr(line, "-v") || strstr(line, "--deep")) ? 1 : 0;
+            int deep = strstr(line, "--deep") ? 1 : 0;
+            EXCEPTION_RECORD *erPtr = g_lastExceptionValid ? &g_lastExceptionRecord : NULL;
+            wd_analyze_crash(wd_hTargetProc, &g_dbgCtx, erPtr, vb, deep);
+        } else {
+            wd_push_event(EVT_WARN, "No debug target running.");
+        }
+    } else if (strncmp(line, "!srcpath", 8) == 0) {
+        const char *path = line + 8;
+        while (*path == ' ' || *path == '\t') path++;
+        /* Strip trailing whitespace/newline */
+        {
+            char *p = (char *)path + strlen(path) - 1;
+            while (p >= path && isspace((unsigned char)*p)) {
+                *p = '\0';
+                p--;
+            }
+        }
+        if (*path == '\0') {
+            char buf[512];
+            _snprintf(buf, sizeof(buf), "Source search path: %s", wd_get_src_path());
+            wd_push_event(EVT_INFO, buf);
+        } else {
+            char buf[512];
+            wd_set_src_path(path);
+            _snprintf(buf, sizeof(buf), "Source search path set to: %s", wd_get_src_path());
+            wd_push_event(EVT_INFO, buf);
+        }
     } else {
-        wd_push_event(EVT_WARN, "Unknown GUI command. Supported: g, s, r, m, dd, uf, b, d");
+        wd_push_event(EVT_WARN, "Unknown GUI command. Supported: g, s, r, m, dd, uf, b, d, !analyze, !analyze -v, !analyze --deep, !srcpath");
     }
 }
 
@@ -1862,6 +1899,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
 #define ID_BTN_ADDBP    114
 #define ID_CHK_FIRSTCHANCE 115
 #define ID_BTN_PAUSE    116
+#define ID_CHK_DEEPSNAP 118
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
@@ -1968,16 +2006,22 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         g_hChkFirstChance = CreateWindowA("BUTTON", "Log 1st Chance",
             WS_CHILD | WS_VISIBLE | BS_CHECKBOX, 0, 0, 0, 0, hwnd,
             (HMENU)ID_CHK_FIRSTCHANCE, wc.hInstance, NULL);
+        g_hChkDeepSnap = CreateWindowA("BUTTON", "Deep Snapshot",
+            WS_CHILD | WS_VISIBLE | BS_CHECKBOX, 0, 0, 0, 0, hwnd,
+            (HMENU)ID_CHK_DEEPSNAP, wc.hInstance, NULL);
         SendMessageA(g_hChkEvtLog, BM_SETCHECK, BST_CHECKED, 0);
         SendMessageA(g_hChkVerbose, BM_SETCHECK, BST_UNCHECKED, 0);
         SendMessageA(g_hChkFirstChance, BM_SETCHECK, BST_UNCHECKED, 0);
+        SendMessageA(g_hChkDeepSnap, BM_SETCHECK, BST_UNCHECKED, 0);
         wd_doEventLog = 1;
         wd_verbose    = 0;
         wd_logFirstChance = 0;
+        wd_snap_enable(0);
 
         SendMessageA(g_hChkVerbose, WM_SETFONT, (WPARAM)g_hFontUI, 0);
         SendMessageA(g_hChkEvtLog,  WM_SETFONT, (WPARAM)g_hFontUI, 0);
         SendMessageA(g_hChkFirstChance, WM_SETFONT, (WPARAM)g_hFontUI, 0);
+        SendMessageA(g_hChkDeepSnap, WM_SETFONT, (WPARAM)g_hFontUI, 0);
 
         g_btns[0] = g_hBtnLaunch;  g_btns[1] = g_hBtnAttach;
         g_btns[2] = g_hBtnDetach;  g_btns[3] = g_hBtnClear;
@@ -2247,6 +2291,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             wd_logFirstChance = !wd_logFirstChance;
             SendMessageA(g_hChkFirstChance, BM_SETCHECK, wd_logFirstChance ? BST_CHECKED : BST_UNCHECKED, 0);
             break;
+        case ID_CHK_DEEPSNAP: {
+            int enabled = !wd_snap_is_enabled();
+            wd_snap_enable(enabled);
+            SendMessageA(g_hChkDeepSnap, BM_SETCHECK, enabled ? BST_CHECKED : BST_UNCHECKED, 0);
+            break;
+        }
         }
         return 0;
     }

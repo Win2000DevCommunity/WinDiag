@@ -8,6 +8,8 @@
 #include "../include/wd_events.h"
 #include "../include/wd_debug.h"
 #include "../include/wd_compat.h"
+#include "../include/wd_deepsnap.h"
+#include "../include/wd_analyze.h"
 #include "../src/wd_disasm.h"
 
 #define LOG_FILE "windiag_report.txt"
@@ -35,7 +37,11 @@ static void cli_log(const char *fmt, ...)
     buf[sizeof(buf) - 1] = '\0';
 
     printf("[%s] %s\n", ts, buf);
-    if (g_log) fprintf(g_log, "[%s] %s\n", ts, buf);
+    fflush(stdout);
+    if (g_log) {
+        fprintf(g_log, "[%s] %s\n", ts, buf);
+        fflush(g_log);
+    }
 }
 
 static void cli_sep(void)
@@ -136,15 +142,23 @@ static void usage(const char *prog)
         "    -v                   Verbose (show DLL loads, thread events)\n"
         "    -firstchance         Log first-chance exceptions (can produce a lot of log)\n"
         "    -nolog               Don't read event logs after debug session\n"
+        "    -deepsnap            Enable rolling pre-crash execution snapshot\n"
+        "                         (required for !analyze --deep)\n"
         "    -o <file>            Save report to file (default: %s)\n"
         "    -sev <n>             With -check: minimum severity to print\n"
         "                         0=info 1=note 2=warn 3=fatal (default 0)\n"
+        "\n"
+        "  Debug commands (while paused):\n"
+        "    !analyze             Basic crash analysis (exception + registers + stack)\n"
+        "    !analyze -v          Full analysis (+ all-threads + module list)\n"
+        "    !analyze --deep      Full + pre-crash snapshot (needs -deepsnap)\n"
         "\n"
         "  Examples:\n"
         "    %s -e myapp.exe\n"
         "    %s -e \"myapp.exe arg1 arg2\"\n"
         "    %s -p 1234\n"
         "    %s -n explorer.exe -v\n"
+        "    %s -n myapp.exe -deepsnap\n"
         "    %s -evtlog\n"
         "    %s -check myapp.exe\n"
         "    %s -check mydll.dll -sev 2\n"
@@ -155,9 +169,11 @@ static void usage(const char *prog)
         "    - On Windows 2000, attached processes are killed on exit\n"
         "    - -check works on any machine; it never runs the target, so\n"
         "      it is safe to use on files you don't trust yet\n"
+        "    - -deepsnap records a rolling ring of runtime events; it uses\n"
+        "      ~350 KB of RAM and must be enabled BEFORE attaching\n"
         "\n",
         prog, prog, prog, prog, prog, prog, LOG_FILE,
-        prog, prog, prog, prog, prog, prog, prog
+        prog, prog, prog, prog, prog, prog, prog, prog, prog
     );
 }
 
@@ -312,6 +328,9 @@ int main(int argc, char **argv)
     const char *outfile   = LOG_FILE;
     int         only_evtl = 0;
     int         sevFilter = SEV_INFO;
+    int         autoGo    = 0;  /* -go: auto-continue past initial breakpoint */
+    int         autoAnalyze = 0; /* -autoanalyze: auto !analyze -v on crash, then quit */
+    int         stdinIsConsole = 0;
     char        cmdline[4096];
 
     printf("\n  WINDIAG v2.0 - Windows Diagnostic Tool (C89, Win2000+)\n\n");
@@ -327,6 +346,10 @@ int main(int argc, char **argv)
             wd_logFirstChance = 1;
         } else if (strcmp(argv[i], "-nolog") == 0) {
             wd_doEventLog = 0;
+        } else if (strcmp(argv[i], "-deepsnap") == 0) {
+            wd_snap_enable(1);
+            cli_log("Deep execution snapshot: ENABLED (ring=%d entries)",
+                    WD_SNAP_RING_SIZE);
         } else if (strcmp(argv[i], "-l") == 0) {
             list_processes();
             return 0;
@@ -351,6 +374,14 @@ int main(int argc, char **argv)
                 strncat(cmdline, argv[j], sizeof(cmdline) - strlen(cmdline) - 1);
             }
             i = argc;
+        } else if (strcmp(argv[i], "-srcpath") == 0 && i + 1 < argc) {
+            wd_set_src_path(argv[++i]);
+            cli_log("Source search path: %s", wd_get_src_path());
+        } else if (strcmp(argv[i], "-go") == 0) {
+            autoGo = 1;
+        } else if (strcmp(argv[i], "-autoanalyze") == 0) {
+            autoAnalyze = 1;
+            autoGo = 1; /* -autoanalyze implies -go */
         } else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
             outfile = argv[++i];
         } else {
@@ -432,12 +463,22 @@ int main(int argc, char **argv)
        session we just poll the ring buffer until the thread reports
        APP_STOPPED, printing whatever lands. If paused, we offer interactive
        controls. Press 'p' while running to break into the debugger. */
+    /* Detect if stdin is a real console (not a pipe/redirect) */
+    {
+        DWORD mode;
+        HANDLE hStdin = GetStdHandle(STD_INPUT_HANDLE);
+        stdinIsConsole = (hStdin != INVALID_HANDLE_VALUE &&
+                          GetConsoleMode(hStdin, &mode));
+    }
+
     while (wd_appState == APP_RUNNING) {
         Sleep(100);
         cli_flush_events();
 
-        /* Non-blocking key check: press 'p' to pause the target */
-        if (!wd_isPaused) {
+        /* Non-blocking key check: press 'p' to pause the target.
+         * Only check _kbhit() when stdin is a real console, otherwise
+         * it may interfere with piped/redirected stdin. */
+        if (!wd_isPaused && stdinIsConsole) {
             if (_kbhit()) {
                 int ch = _getch();
                 if (ch == 'p' || ch == 'P') {
@@ -450,10 +491,36 @@ int main(int argc, char **argv)
 
         if (wd_isPaused) {
             char line[128];
+
+            /* Auto-go: skip the initial breakpoint automatically */
+            if (autoGo) {
+                autoGo = 0; /* only auto-go once */
+                cli_log("Auto-continuing past initial breakpoint...");
+                g_debugAction = ACTION_GO;
+                SetEvent(g_hDebugContinueEvent);
+                /* Wait for debug thread to mark as running */
+                while (wd_isPaused && wd_appState == APP_RUNNING) {
+                    Sleep(10);
+                }
+                continue;
+            }
+
+            /* Auto-analyze: if we hit a crash, run !analyze -v and quit */
+            if (autoAnalyze && g_dbgHasContext && g_lastExceptionValid) {
+                cli_log("Auto-analyzing crash...");
+                wd_analyze_crash(wd_hTargetProc, &g_dbgCtx,
+                                 &g_lastExceptionRecord, 1, wd_snap_is_enabled());
+                cli_flush_events();
+                wd_stop_monitoring();
+                break;
+            }
+
             printf("\n============================================================\n");
             printf("Commands: [g] Go, [s] Step, [b <hex_addr>] Add BP, [d <hex_addr>] Del BP,\n");
             printf("          [r] Regs, [m <hex_addr> [len]] Mem, [dd <hex_addr> [count]] Dword Dump,\n");
-            printf("          [uf <symbol/addr> [count]] Unassemble, [q] Quit\n");
+            printf("          [uf <symbol/addr> [count]] Unassemble,\n");
+            printf("          [!analyze] [!analyze -v] [!analyze --deep] Crash analysis,\n");
+            printf("          [q] Quit\n");
             printf("(windiag-dbg) ");
             fflush(stdout);
             if (fgets(line, sizeof(line), stdin)) {
@@ -465,11 +532,15 @@ int main(int argc, char **argv)
                 if (strcmp(line, "g") == 0) {
                     g_debugAction = ACTION_GO;
                     SetEvent(g_hDebugContinueEvent);
-                    Sleep(50);
+                    while (wd_isPaused && wd_appState == APP_RUNNING) {
+                        Sleep(10);
+                    }
                 } else if (strcmp(line, "s") == 0) {
                     g_debugAction = ACTION_STEP;
                     SetEvent(g_hDebugContinueEvent);
-                    Sleep(50);
+                    while (wd_isPaused && wd_appState == APP_RUNNING) {
+                        Sleep(10);
+                    }
                 } else if (strcmp(line, "r") == 0) {
                     if (g_dbgHasContext) {
                         printf("EAX=%08lX EBX=%08lX ECX=%08lX EDX=%08lX\n",
@@ -568,6 +639,37 @@ int main(int argc, char **argv)
                     }
                 } else if (strcmp(line, "q") == 0) {
                     wd_stop_monitoring();
+                } else if (strcmp(line, "!analyze") == 0 ||
+                           strcmp(line, "!analyze -v") == 0 ||
+                           strcmp(line, "!analyze --deep") == 0) {
+                    int vb   = (strstr(line, "-v") || strstr(line, "--deep")) ? 1 : 0;
+                    int deep = strstr(line, "--deep") ? 1 : 0;
+                    if (!g_dbgHasContext) {
+                        printf("No register context available — target must be paused.\n");
+                    } else {
+                        EXCEPTION_RECORD *erPtr = g_lastExceptionValid
+                                                  ? &g_lastExceptionRecord : NULL;
+                        wd_analyze_crash(wd_hTargetProc, &g_dbgCtx, erPtr,
+                                         vb, deep);
+                        cli_flush_events();
+                    }
+                } else if (strncmp(line, "!srcpath", 8) == 0) {
+                    const char *path = line + 8;
+                    while (*path == ' ' || *path == '\t') path++;
+                    /* Strip trailing whitespace/newline */
+                    {
+                        char *p = (char *)path + strlen(path) - 1;
+                        while (p >= path && isspace((unsigned char)*p)) {
+                            *p = '\0';
+                            p--;
+                        }
+                    }
+                    if (*path == '\0') {
+                        printf("Source search path: %s\n", wd_get_src_path());
+                    } else {
+                        wd_set_src_path(path);
+                        printf("Source search path set to: %s\n", wd_get_src_path());
+                    }
                 } else {
                     printf("Unknown command.\n");
                 }

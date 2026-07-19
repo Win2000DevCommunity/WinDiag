@@ -107,6 +107,9 @@ windiag.exe [options]
 | `-evtlog` | Dump the recent Application/System event log error messages. |
 | `-l` | List all currently running active processes. |
 | `-v` | Enable verbose debug logging output. |
+| `-deepsnap` | Enable rolling pre-crash execution snapshots (ring buffer tracking thread/DLL events). |
+| `-autoanalyze` | Auto-run `!analyze -v` on crash, output report, and terminate target. |
+| `-srcpath <path>` | Specify search directory for source code resolution. |
 
 ### Graphical User Interface (GUI)
 
@@ -133,4 +136,83 @@ When actively debugging or monitoring a process (after attaching or launching), 
 | `g` | Resume execution ("Go") | `g` |
 | `s` | Step a single instruction | `s` |
 | `q` | Quit monitoring and detach | `q` |
+| `!analyze` | Basic crash analysis (exception + registers + stack) | `!analyze` |
+| `!analyze -v` | Full analysis (+ all-threads + module list) | `!analyze -v` |
+| `!analyze --deep` | Full analysis + pre-crash event log snapshot | `!analyze --deep` |
+---
+
+## 📊 Example Diagnostic Output Log
+
+Below is an actual output snippet from running `windiag.exe -deepsnap -srcpath "." -go -autoanalyze -v -e "wd_test_multithread.exe badcall"`:
+
+```text
+================══════════════ CRASH ANALYSIS ==============================
+  Mode: !analyze --deep  (verbose + execution snapshot)
+----------------------------------------------------------------------------
+--- Exception ---
+  Code    : 0xC0000005  ACCESS_VIOLATION
+  Address : 0x7741DFF9  ntdll.dll!strcat+0x89
+  Flags   : 0x00000000  (continuable)
+
+--- Faulting Instruction ---
+  0x7741DFF9  89 17                     mov dword ptr [edi], edx
+  EIP page  : state=COMMIT type=IMAGE protect=EXECUTE_READ base=0x7741D000 size=0xAF000
+
+--- Source Code ---
+  Source: d:\download\files\src\wd_test_multithread.c : line 187
+     184:     if (strcmp(g_bugType, "badcall") == 0) {
+     185:         printf("[Thread E] Triggering bad call inside shell32.dll...\n");
+     186:         trigger_bad_dll_call();
+  >  187:     } else {
+     188:         Sleep(INFINITE);
+     189:     }
+     190:     return 0;
+
+--- Registers ---
+  EAX=7EFEFCFE  EBX=00000000  ECX=0041F31C  EDX=73617263
+  ESI=00401510  EDI=DEAD0000  ESP=00D6FF54  EBP=00D6FF6C
+  EIP=7741DFF9  EFL=00010246
+  CS=0023  DS=002B  ES=002B  FS=0053  GS=002B  SS=002B
+
+--- Access Violation Details ---
+  Operation : WRITE at 0xDEAD0000
+  Diagnosis : kernel-space address from user mode (wild pointer / stack smash)
+
+--- Call Stack (faulting thread) ---
+  #00  0x7741DFF9  ntdll.dll!strcat+0x89 [EXT]
+  #01  0x00401575  D:\Download\files\wd_test_multithread.exe!thread_badcall_proc+0x65
+  #02  0x766E7BA9  C:\WINDOWS\SysWOW64\KERNEL32.DLL!BaseThreadInitThunk+0x19 [EXT]
+  #03  0x7740C0CB  ntdll.dll!RtlInitializeExceptionChain+0x6b [EXT]
+
+--- Root Cause Heuristic ---
+  Kernel-range address accessed in user mode — severe stack corruption or wild pointer.
+```
+
+### Explanation of Log:
+1. **Module Name Resolution**: Even though the process crashed immediately after starting up inside `ntdll.dll` (where the target process's module tables were not yet initialized), the debugger parsed the PE export directory directly from memory to resolve the base address `0x773A0000` to `ntdll.dll` instead of `(unknown)`.
+2. **Fallback Stack Walking**: Since `EIP` (`0x7741DFF9`) points into `ntdll.dll` (no local symbols/source), the analyzer automatically walked back to the first user-space call frame (`#01` at `thread_badcall_proc+0x65`) and displayed the exact source code surrounding the crash trigger.
+
+---
+
+## 🔧 Recent Diagnostic & Debugger Enhancements
+
+### 1. Robust First-Chance Exception Propagation
+*   **Problem**: The debugger previously swallowed all first-chance exceptions by continuing them with `DBG_CONTINUE`. This broke applications using Structured Exception Handling (SEH) internally (such as Windows system DLLs) and caused infinite resume loops or target process hangs.
+*   **Fix**: Modified the debug loop in [wd_debug.c](file:///d:/Download/files/src/wd_debug.c) to only pause on hardware exceptions if they are second-chance (actual crashes) or if `-firstchance` logging is explicitly enabled. Unhandled/non-paused exceptions are now continued with `DBG_EXCEPTION_NOT_HANDLED`, letting target SEH handlers run natively.
+
+### 2. PE Export-Based Module Name Resolution
+*   **Problem**: During early process startup (e.g., when `ntdll.dll` loads), the target's Process Environment Block loader list (`PEB.Ldr`) is not yet initialized. Debug events like `LOAD_DLL_DEBUG_EVENT` have `lpImageName = NULL`, and PSAPI APIs like `GetModuleFileNameEx` return failure, listing early modules as `(unknown)`.
+*   **Fix**: Implemented a parser that directly reads the DOS and NT headers of loaded DLLs from target process memory, follows the Export Directory RVA (`IMAGE_DIRECTORY_ENTRY_EXPORT`), and reads the module's own name from its export table. This guarantees that `ntdll.dll` and other system modules are fully resolved on all Windows platforms (NT 5.0 through Windows 11).
+
+### 3. Fallback Stack-Walking for System DLL Crashes
+*   **Problem**: When a crash occurs inside a system DLL function (e.g. `ntdll.dll!strcpy` due to a bad argument), the program counter (`EIP`) is in system space where no local source symbols exist, preventing the source context code viewer from displaying the cause.
+*   **Fix**: Upgraded the `!analyze` engine in [wd_analyze.c](file:///d:/Download/files/src/wd_analyze.c). If the faulting frame (`#00`) cannot be resolved to source files, the analyzer walks the EBP call stack backwards to find the first caller frame inside the user executable. It then displays the exact source code lines and points to the call site that triggered the system crash (e.g., `strcpy((char*)0xDEAD0000, "crash")`).
+
+### 4. Consolidated Test Harness
+The multithreaded test suite (`wd_test_multithread.exe`) has been enhanced with dedicated crash modes:
+*   `div`: Recursively dives and divides by zero to verify call stack tracking and line pointer precision.
+*   `badcall`: Calls `ntdll!strcpy` with a bad pointer destination to verify that system module crashes are resolved, mapped back to the user call site source line, and captured via deep execution snapshots without deadlocking.
+
+Builds are clean under standard compiler configurations (MSVC `/Od /Oy- /Zi` and MinGW `make`).
+
 

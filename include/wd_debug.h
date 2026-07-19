@@ -5,6 +5,7 @@
 #define WD_DEBUG_H
 
 #include "wd_common.h"
+#include "wd_deepsnap.h"
 
 /* Global monitoring state (read-only to callers; owned by wd_debug.c) */
 extern int    wd_appState;      /* APP_IDLE / APP_RUNNING / APP_STOPPED  */
@@ -25,6 +26,10 @@ extern DWORD   g_dbgThreadId;
 extern HANDLE  g_dbgThreadHandle;
 extern HANDLE  g_hDebugContinueEvent; /* Event to signal debug thread continuation */
 extern int     g_debugAction;    /* ACTION_NONE / ACTION_STEP / ACTION_GO */
+
+/* Last captured exception info — written by debug loop, read by !analyze */
+extern EXCEPTION_RECORD g_lastExceptionRecord;
+extern BOOL             g_lastExceptionValid;  /* 1 = g_lastExceptionRecord is fresh */
 
 #define ACTION_NONE 0
 #define ACTION_STEP 1

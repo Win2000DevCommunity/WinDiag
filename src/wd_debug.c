@@ -6,6 +6,8 @@
 #include "../include/wd_events.h"
 #include "../include/wd_apichk.h"
 #include "../include/wd_history.h"
+#include "../include/wd_deepsnap.h"
+#include "../include/wd_analyze.h"
 
 int    wd_appState     = APP_IDLE;
 DWORD  wd_targetPid    = 0;
@@ -45,6 +47,10 @@ static char            g_targetExeName[MAX_PATH] = "";
 static APICHK_RESULT   g_apichkResults[MAX_APICHK_RESULTS];
 static int             g_apichkCount = 0;
 static int    g_restore_bp_on_go = 0;
+
+/* ── Last exception record (for !analyze outside pause_and_wait) ─────── */
+EXCEPTION_RECORD g_lastExceptionRecord;
+BOOL             g_lastExceptionValid = FALSE;
 
 void wd_debug_set_notify_window(HWND hwnd)
 {
@@ -205,6 +211,51 @@ static void handle_debug_string(OUTPUT_DEBUG_STRING_INFO *ods)
     wd_dbgStrCount++;
 }
 
+static int get_dll_name_from_pe(LPVOID base, char *out, int outLen)
+{
+    IMAGE_DOS_HEADER dh;
+    IMAGE_NT_HEADERS nh;
+    SIZE_T           nr;
+    BYTE            *ntPtr;
+    DWORD            exportRva;
+    IMAGE_EXPORT_DIRECTORY expDir;
+    char             tempName[MAX_PATH];
+
+    if (!base) return 0;
+    if (!ReadProcessMemory(wd_hTargetProc, base, &dh, sizeof(dh), &nr) || nr != sizeof(dh))
+        return 0;
+    if (dh.e_magic != IMAGE_DOS_SIGNATURE)
+        return 0;
+
+    ntPtr = (BYTE *)base + dh.e_lfanew;
+    if (!ReadProcessMemory(wd_hTargetProc, ntPtr, &nh, sizeof(nh), &nr) || nr != sizeof(nh))
+        return 0;
+    if (nh.Signature != IMAGE_NT_SIGNATURE)
+        return 0;
+
+    exportRva = nh.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
+    if (exportRva == 0)
+        return 0;
+
+    if (!ReadProcessMemory(wd_hTargetProc, (BYTE *)base + exportRva, &expDir, sizeof(expDir), &nr) || nr != sizeof(expDir))
+        return 0;
+
+    if (expDir.Name == 0)
+        return 0;
+
+    if (!ReadProcessMemory(wd_hTargetProc, (BYTE *)base + expDir.Name, tempName, sizeof(tempName) - 1, &nr))
+        return 0;
+    
+    tempName[sizeof(tempName) - 1] = '\0';
+    if (tempName[0] != '\0') {
+        strncpy(out, tempName, outLen - 1);
+        out[outLen - 1] = '\0';
+        return 1;
+    }
+
+    return 0;
+}
+
 /* ── DLL name resolution from LOAD_DLL_DEBUG_INFO ─────────────────────── */
 static void get_dll_name(LOAD_DLL_DEBUG_INFO *ld, char *out, int outLen)
 {
@@ -214,23 +265,26 @@ static void get_dll_name(LOAD_DLL_DEBUG_INFO *ld, char *out, int outLen)
     WCHAR   wraw[MAX_PATH];
 
     out[0] = '\0';
-    if (!ld->lpImageName) return;
-
-    if (!ReadProcessMemory(wd_hTargetProc, ld->lpImageName, &ptr, sizeof(ptr), &nr))
-        return;
-    if (!ptr) return;
-
-    if (ld->fUnicode) {
-        if (ReadProcessMemory(wd_hTargetProc, ptr, wraw, sizeof(wraw) - 2, &nr)) {
-            wraw[MAX_PATH - 1] = L'\0';
-            WideCharToMultiByte(CP_ACP, 0, wraw, -1, out, outLen, NULL, NULL);
+    if (ld->lpImageName) {
+        if (ReadProcessMemory(wd_hTargetProc, ld->lpImageName, &ptr, sizeof(ptr), &nr) && ptr) {
+            if (ld->fUnicode) {
+                if (ReadProcessMemory(wd_hTargetProc, ptr, wraw, sizeof(wraw) - 2, &nr)) {
+                    wraw[MAX_PATH - 1] = L'\0';
+                    WideCharToMultiByte(CP_ACP, 0, wraw, -1, out, outLen, NULL, NULL);
+                }
+            } else {
+                if (ReadProcessMemory(wd_hTargetProc, ptr, raw, sizeof(raw) - 1, &nr)) {
+                    raw[MAX_PATH - 1] = '\0';
+                    strncpy(out, raw, outLen - 1);
+                    out[outLen - 1] = '\0';
+                }
+            }
         }
-    } else {
-        if (ReadProcessMemory(wd_hTargetProc, ptr, raw, sizeof(raw) - 1, &nr)) {
-            raw[MAX_PATH - 1] = '\0';
-            strncpy(out, raw, outLen - 1);
-            out[outLen - 1] = '\0';
-        }
+    }
+
+    /* Fallback: extract the module name directly from the PE headers in memory */
+    if (out[0] == '\0') {
+        get_dll_name_from_pe(ld->lpBaseOfDll, out, outLen);
     }
 }
 
@@ -314,6 +368,31 @@ static void handle_exception(EXCEPTION_DEBUG_INFO *ei, int *firstBreak)
     wd_exCount++;
 }
 
+/* Record this exception in the deepsnap ring and the last-record cache */
+static void record_exception_snapshot(EXCEPTION_DEBUG_INFO *ei)
+{
+    DWORD code = ei->ExceptionRecord.ExceptionCode;
+    int evtType;
+
+    if (code == EXCEPTION_BREAKPOINT)
+        evtType = SNAP_EVT_BREAKPOINT;
+    else if (code == EXCEPTION_SINGLE_STEP)
+        evtType = SNAP_EVT_SINGLESTEP;
+    else
+        evtType = SNAP_EVT_EXCEPTION;
+
+    wd_snap_push(wd_hTargetProc,
+                 (DWORD)(DWORD_PTR)ei->ExceptionRecord.ExceptionAddress,
+                 evtType,
+                 ei->dwFirstChance);
+
+    /* Cache the exception record so !analyze can access it later */
+    if (!ei->dwFirstChance || code == EXCEPTION_BREAKPOINT) {
+        g_lastExceptionRecord = ei->ExceptionRecord;
+        g_lastExceptionValid  = TRUE;
+    }
+}
+
 /* ── Walk the EBP frame chain and log the call stack ─────────────────── */
 static void walk_call_stack(HANDLE hThread, CONTEXT *ctx)
 {
@@ -371,6 +450,11 @@ static void pause_and_wait(DEBUG_EVENT *de, DWORD code, DWORD *cont)
     GetThreadContext(hThread, &g_dbgCtx);
     g_dbgHasContext = TRUE;
 
+    if (de->dwDebugEventCode == EXCEPTION_DEBUG_EVENT) {
+        g_lastExceptionRecord = de->u.Exception.ExceptionRecord;
+        g_lastExceptionValid  = TRUE;
+    }
+
     /* --- Software breakpoint adjustment --- */
     if (code == EXCEPTION_BREAKPOINT) {
         bp_addr = (DWORD_PTR)de->u.Exception.ExceptionRecord.ExceptionAddress;
@@ -422,35 +506,44 @@ static void pause_and_wait(DEBUG_EVENT *de, DWORD code, DWORD *cont)
 
     /* --- Walk call stack on crashes --- */
     if (code != EXCEPTION_BREAKPOINT && code != EXCEPTION_SINGLE_STEP) {
-        DWORD stackAddrs[8];
-        int   stackDepth = 0;
-        DWORD ebpW;
-        SIZE_T nrW;
-
-        walk_call_stack(hThread, &g_dbgCtx);
-
-        /* Collect return addresses for history record */
-        ebpW = g_dbgCtx.Ebp;
-        for (stackDepth = 0; stackDepth < 8; stackDepth++) {
-            DWORD retAddrW;
-            if (ebpW == 0 || ebpW == 0xFFFFFFFF || (ebpW & 3)) break;
-            if (!ReadProcessMemory(wd_hTargetProc, (LPCVOID)(DWORD_PTR)(ebpW + 4),
-                                   &retAddrW, 4, &nrW) || nrW != 4) break;
-            if (retAddrW == 0) break;
-            stackAddrs[stackDepth] = retAddrW;
-            if (!ReadProcessMemory(wd_hTargetProc, (LPCVOID)(DWORD_PTR)ebpW,
-                                   &ebpW, 4, &nrW) || nrW != 4) break;
-        }
-
-        /* Record crash in history */
+        /* Walk call stack and record crash — keep for history module */
         {
-            DWORD modOffset = 0;
-            const char *modName = wd_mod_resolve((DWORD)g_dbgCtx.Eip, &modOffset);
-            wd_history_add(g_crashRecords, &g_crashRecordCount, MAX_CRASH_RECORDS,
-                           (DWORD)g_dbgCtx.Eip, code,
-                           modName ? modName : "(unknown)", modOffset,
-                           g_targetExeName, stackAddrs, stackDepth);
-            wd_history_save(g_historyFile, g_crashRecords, g_crashRecordCount);
+            DWORD stackAddrs[8];
+            int   stackDepth = 0;
+            DWORD ebpW;
+            SIZE_T nrW;
+
+            ebpW = g_dbgCtx.Ebp;
+            for (stackDepth = 0; stackDepth < 8; stackDepth++) {
+                DWORD retAddrW;
+                if (ebpW == 0 || ebpW == 0xFFFFFFFF || (ebpW & 3)) break;
+                if (!ReadProcessMemory(wd_hTargetProc, (LPCVOID)(DWORD_PTR)(ebpW + 4),
+                                       &retAddrW, 4, &nrW) || nrW != 4) break;
+                if (retAddrW == 0) break;
+                stackAddrs[stackDepth] = retAddrW;
+                if (!ReadProcessMemory(wd_hTargetProc, (LPCVOID)(DWORD_PTR)ebpW,
+                                       &ebpW, 4, &nrW) || nrW != 4) break;
+            }
+
+            /* Record crash in history */
+            {
+                DWORD modOffset = 0;
+                const char *modName = wd_mod_resolve((DWORD)g_dbgCtx.Eip, &modOffset);
+                wd_history_add(g_crashRecords, &g_crashRecordCount, MAX_CRASH_RECORDS,
+                               (DWORD)g_dbgCtx.Eip, code,
+                               modName ? modName : "(unknown)", modOffset,
+                               g_targetExeName, stackAddrs, stackDepth);
+                wd_history_save(g_historyFile, g_crashRecords, g_crashRecordCount);
+            }
+
+            /* Deep crash analysis (replaces the old inline walk) */
+            {
+                EXCEPTION_RECORD *erPtr = g_lastExceptionValid
+                                          ? &g_lastExceptionRecord : NULL;
+                wd_analyze_crash(wd_hTargetProc, &g_dbgCtx, erPtr,
+                                 0,  /* basic: verbose=0 */
+                                 0); /* deepmode=0 (user can run !analyze --deep manually) */
+            }
         }
     }
 
@@ -568,6 +661,10 @@ static void dispatch_debug_event(DEBUG_EVENT *de, DWORD *cont, int *firstBreak, 
                       (DWORD)(DWORD_PTR)ld->lpBaseOfDll, dname);
             wd_push_event(EVT_DLL, buf);
         }
+        /* Record DLL load in snapshot ring regardless of verbose flag */
+        wd_snap_push(wd_hTargetProc,
+                     (DWORD)(DWORD_PTR)ld->lpBaseOfDll,
+                     SNAP_EVT_DLL_LOAD, 0);
         wd_dllCount++;
         if (ld->hFile) CloseHandle(ld->hFile);
         break;
@@ -590,13 +687,13 @@ static void dispatch_debug_event(DEBUG_EVENT *de, DWORD *cont, int *firstBreak, 
         DWORD code = ei->ExceptionRecord.ExceptionCode;
         int shouldPause = 0;
 
+        /* Always record in the snapshot ring before handling */
+        record_exception_snapshot(ei);
+
         handle_exception(ei, firstBreak);
 
         /* Decide if we should pause */
-        if (code == EXCEPTION_BREAKPOINT) {
-            shouldPause = 1;
-        }
-        else if (code == EXCEPTION_SINGLE_STEP) {
+        if (code == EXCEPTION_BREAKPOINT || code == EXCEPTION_SINGLE_STEP) {
             shouldPause = 1;
         }
         else if (code == EXCEPTION_ACCESS_VIOLATION ||
@@ -605,12 +702,14 @@ static void dispatch_debug_event(DEBUG_EVENT *de, DWORD *cont, int *firstBreak, 
                  code == EXCEPTION_INT_DIVIDE_BY_ZERO ||
                  code == EXCEPTION_STACK_OVERFLOW ||
                  code == EXCEPTION_ARRAY_BOUNDS_EXCEEDED) {
-            shouldPause = 1;
+            if (!ei->dwFirstChance || wd_logFirstChance) {
+                shouldPause = 1;
+            }
         }
 
         if (shouldPause && g_hDebugContinueEvent) {
             pause_and_wait(de, code, cont);
-        } else if (!ei->dwFirstChance) {
+        } else {
             *cont = DBG_EXCEPTION_NOT_HANDLED;
         }
         break;
@@ -756,7 +855,6 @@ static DWORD WINAPI debug_thread_proc(LPVOID param)
 
         wd_mod_reset();
         wd_mod_snapshot(pid);
-        wd_dbghelp_load(wd_hTargetProc);
 
         /* Resolve exe name for history matching */
         GetModuleFileNameExA(wd_hTargetProc, NULL, g_targetExeName, MAX_PATH);
@@ -791,7 +889,7 @@ static DWORD WINAPI debug_thread_proc(LPVOID param)
         buf[sizeof(buf) - 1] = '\0';
 
         if (!CreateProcessA(NULL, buf, NULL, NULL, FALSE,
-                             DEBUG_PROCESS | DEBUG_ONLY_THIS_PROCESS | CREATE_NEW_CONSOLE,
+                             DEBUG_PROCESS | DEBUG_ONLY_THIS_PROCESS,
                              NULL, NULL, &si, &pi)) {
             char msg[256];
             _snprintf(msg, sizeof(msg), "CreateProcess failed: error %lu", GetLastError());
@@ -806,7 +904,6 @@ static DWORD WINAPI debug_thread_proc(LPVOID param)
         wd_launched = 1;
 
         wd_mod_reset();
-        wd_dbghelp_load(wd_hTargetProc);
 
         /* Store exe name for history */
         strncpy(g_targetExeName, g_launchCmdline, MAX_PATH - 1);
@@ -868,6 +965,8 @@ int wd_start_monitoring_pid(DWORD pid)
     g_attachPid = pid;
     g_launchCmdline[0] = '\0';
     wd_appState = APP_RUNNING;
+    g_lastExceptionValid = FALSE;
+    wd_snap_reset();
     g_hDebugThread = CreateThread(NULL, 0, debug_thread_proc, NULL, 0, NULL);
     return g_hDebugThread != NULL;
 }
@@ -883,6 +982,8 @@ int wd_start_monitoring_launch(const char *cmdline)
     strncpy(g_launchCmdline, cmdline, sizeof(g_launchCmdline) - 1);
     g_launchCmdline[sizeof(g_launchCmdline) - 1] = '\0';
     wd_appState = APP_RUNNING;
+    g_lastExceptionValid = FALSE;
+    wd_snap_reset();
     g_hDebugThread = CreateThread(NULL, 0, debug_thread_proc, NULL, 0, NULL);
     return g_hDebugThread != NULL;
 }

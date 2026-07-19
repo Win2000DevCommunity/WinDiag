@@ -21,6 +21,10 @@ void wd_dbghelp_load(HANDLE hProcess);
 void wd_dbghelp_unload(void);
 int  wd_dbghelp_available(void);
 void wd_sym_resolve(DWORD addr, char *out, int outLen);
+int  wd_sym_resolve_line(DWORD addr, char *outSourceFile, int maxFile, DWORD *outLineNum);
+void wd_dbghelp_load_module(DWORD base, DWORD size, const char *imagePath);
+void wd_set_src_path(const char *path);
+const char *wd_get_src_path(void);
 
 /* ── PE header inspection (used by both debug loop and compat scanner) ── */
 /* Returns 1 on success and fills *outSize/*outMachine, 0 if not a valid PE */

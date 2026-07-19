@@ -2,6 +2,7 @@
  * wd_backend.c — exception decoding, module tracking, symbol resolution
  */
 #include "../include/wd_backend.h"
+#include "../include/wd_events.h"
 
 /* ═══ Exception table ═══════════════════════════════════════════════════ */
 static EX_INFO g_exTable[] = {
@@ -143,6 +144,17 @@ typedef DWORD (WINAPI *PFN_SymSetOptions)(DWORD);
 
 typedef struct {
     DWORD SizeOfStruct;
+    PVOID Key;
+    DWORD LineNumber;
+    char *FileName;
+    DWORD Address;
+} MY_LINE;
+
+typedef BOOL  (WINAPI *PFN_SymGetLineFromAddr)(HANDLE, DWORD, PDWORD, MY_LINE *);
+typedef BOOL  (WINAPI *PFN_SymSetSearchPath)(HANDLE, LPCSTR);
+
+typedef struct {
+    DWORD SizeOfStruct;
     DWORD Address;
     DWORD Size;
     DWORD Flags;
@@ -156,29 +168,76 @@ static PFN_SymCleanup        g_SymCleanup = NULL;
 static PFN_SymGetSymFromAddr g_SymAddr    = NULL;
 static PFN_SymGetOptions     g_SymGetOpts = NULL;
 static PFN_SymSetOptions     g_SymSetOpts = NULL;
+static PFN_SymGetLineFromAddr g_SymGetLine = NULL;
+static PFN_SymSetSearchPath   g_SymSetPath = NULL;
 static HANDLE                g_symProc    = NULL;
 static int                   g_symAvail   = 0;
 
+static char                  g_srcPath[MAX_PATH] = "";
+
 void wd_dbghelp_load(HANDLE hProcess)
 {
-    g_symProc = hProcess;
-    g_hDbgHelp = LoadLibraryA("dbghelp.dll");
-    if (!g_hDbgHelp) return;
+    char sysDir[MAX_PATH];
+    char dbghelpPath[MAX_PATH];
+    DWORD opts;
 
-    g_SymInit    = (PFN_SymInitialize)    GetProcAddress(g_hDbgHelp, "SymInitialize");
-    g_SymCleanup = (PFN_SymCleanup)       GetProcAddress(g_hDbgHelp, "SymCleanup");
-    g_SymAddr    = (PFN_SymGetSymFromAddr)GetProcAddress(g_hDbgHelp, "SymGetSymFromAddr");
-    g_SymGetOpts = (PFN_SymGetOptions)    GetProcAddress(g_hDbgHelp, "SymGetOptions");
-    g_SymSetOpts = (PFN_SymSetOptions)    GetProcAddress(g_hDbgHelp, "SymSetOptions");
+    g_symProc  = hProcess;
+    g_hDbgHelp = NULL;
 
-    if (g_SymInit && g_SymAddr && g_symProc) {
-        if (g_SymGetOpts && g_SymSetOpts) {
-            DWORD opts = g_SymGetOpts();
-            opts |= 0x4; /* SYMOPT_DEFERRED_LOADS */
-            g_SymSetOpts(opts);
-        }
-        if (g_SymInit(g_symProc, NULL, TRUE))
-            g_symAvail = 1;
+    /* Build explicit full path so we always load the same bitness as
+     * ourselves.  GetSystemDirectoryA returns SysWOW64 for 32-bit
+     * processes running under WOW64 on 64-bit Windows, and System32 on
+     * a true 32-bit OS — both are correct.                            */
+    if (GetSystemDirectoryA(sysDir, sizeof(sysDir)) != 0) {
+        _snprintf(dbghelpPath, sizeof(dbghelpPath), "%s\\dbghelp.dll", sysDir);
+        g_hDbgHelp = LoadLibraryA(dbghelpPath);
+    }
+    if (!g_hDbgHelp) {
+        /* Fallback: DLL search-order (works on real Win2000) */
+        g_hDbgHelp = LoadLibraryA("dbghelp.dll");
+    }
+    if (!g_hDbgHelp) {
+        char dbgmsg[256];
+        _snprintf(dbgmsg, sizeof(dbgmsg),
+            "dbghelp.dll unavailable (error %lu) — symbol/source lookup disabled",
+            GetLastError());
+        wd_push_event(EVT_WARN, dbgmsg);
+        return;
+    }
+
+    g_SymInit    = (PFN_SymInitialize)     GetProcAddress(g_hDbgHelp, "SymInitialize");
+    g_SymCleanup = (PFN_SymCleanup)        GetProcAddress(g_hDbgHelp, "SymCleanup");
+    g_SymAddr    = (PFN_SymGetSymFromAddr) GetProcAddress(g_hDbgHelp, "SymGetSymFromAddr");
+    g_SymGetOpts = (PFN_SymGetOptions)     GetProcAddress(g_hDbgHelp, "SymGetOptions");
+    g_SymSetOpts = (PFN_SymSetOptions)     GetProcAddress(g_hDbgHelp, "SymSetOptions");
+    g_SymGetLine = (PFN_SymGetLineFromAddr)GetProcAddress(g_hDbgHelp, "SymGetLineFromAddr");
+    g_SymSetPath = (PFN_SymSetSearchPath)  GetProcAddress(g_hDbgHelp, "SymSetSearchPath");
+
+    if (!g_SymInit || !g_SymAddr || !g_symProc) return;
+
+    /* Set options BEFORE SymInitialize */
+    if (g_SymGetOpts && g_SymSetOpts) {
+        opts  = g_SymGetOpts();
+        opts |= 0x4;   /* SYMOPT_DEFERRED_LOADS   */
+        opts |= 0x100; /* SYMOPT_LOAD_LINES        */
+        opts |= 0x200; /* SYMOPT_OMAP_FIND_NEAREST */
+        g_SymSetOpts(opts);
+    }
+
+    /* fInvadeProcess=TRUE: scan the process module list now, since
+     * we initialize DbgHelp on-demand at crash/pause time when the process
+     * is fully loaded and stable. */
+    if (g_SymInit(g_symProc,
+                  g_srcPath[0] != '\0' ? g_srcPath : NULL,
+                  TRUE)) {
+        g_symAvail = 1;
+        wd_push_event(EVT_OK, "DbgHelp: symbol engine active (PDB + source line support)");
+    } else {
+        char dbgmsg[128];
+        _snprintf(dbgmsg, sizeof(dbgmsg),
+            "SymInitialize failed (error %lu) — using module+offset only",
+            GetLastError());
+        wd_push_event(EVT_WARN, dbgmsg);
     }
 }
 
@@ -191,11 +250,54 @@ void wd_dbghelp_unload(void)
     g_hDbgHelp = NULL;
     g_SymInit = NULL; g_SymCleanup = NULL; g_SymAddr = NULL;
     g_SymGetOpts = NULL; g_SymSetOpts = NULL;
+    g_SymGetLine = NULL; g_SymSetPath = NULL;
     g_symProc = NULL;
     g_symAvail = 0;
 }
 
-int wd_dbghelp_available(void) { return g_symAvail; }
+int wd_dbghelp_available(void)
+{
+    /* If already loaded, it's available */
+    if (g_symAvail) return 1;
+
+    /* Otherwise, probe if it is present in the system */
+    {
+        char sysDir[MAX_PATH];
+        char dbghelpPath[MAX_PATH];
+        HMODULE hTemp = NULL;
+
+        if (GetSystemDirectoryA(sysDir, sizeof(sysDir)) != 0) {
+            _snprintf(dbghelpPath, sizeof(dbghelpPath), "%s\\dbghelp.dll", sysDir);
+            hTemp = LoadLibraryExA(dbghelpPath, NULL, 0x00000002); /* LOAD_LIBRARY_AS_DATAFILE */
+        }
+        if (!hTemp) {
+            hTemp = LoadLibraryExA("dbghelp.dll", NULL, 0x00000002);
+        }
+        if (hTemp) {
+            FreeLibrary(hTemp);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Called for every LOAD_DLL_DEBUG_EVENT so that DbgHelp knows about
+ * each module as it maps in (required when fInvadeProcess was FALSE). */
+void wd_dbghelp_load_module(DWORD base, DWORD size, const char *imagePath)
+{
+    typedef DWORD (WINAPI *PFN_SymLoadModule)(HANDLE, HANDLE, LPCSTR,
+                                              LPCSTR, DWORD, DWORD);
+    static PFN_SymLoadModule s_SymLoad = NULL;
+
+    if (!g_symAvail || !g_hDbgHelp || !g_symProc) return;
+
+    if (!s_SymLoad) {
+        s_SymLoad = (PFN_SymLoadModule)GetProcAddress(g_hDbgHelp, "SymLoadModule");
+        if (!s_SymLoad) return;
+    }
+
+    s_SymLoad(g_symProc, NULL, imagePath, NULL, base, size);
+}
 
 void wd_sym_resolve(DWORD addr, char *out, int outLen)
 {
@@ -218,6 +320,43 @@ void wd_sym_resolve(DWORD addr, char *out, int outLen)
     }
     _snprintf(out, outLen - 1, "%s+0x%lx", mod, offset);
     out[outLen - 1] = '\0';
+}
+
+int wd_sym_resolve_line(DWORD addr, char *outSourceFile, int maxFile, DWORD *outLineNum)
+{
+    if (g_symAvail && g_SymGetLine && g_symProc) {
+        MY_LINE line;
+        DWORD   disp = 0;
+        memset(&line, 0, sizeof(line));
+        line.SizeOfStruct = sizeof(line);
+        if (g_SymGetLine(g_symProc, addr, &disp, &line)) {
+            if (outSourceFile && line.FileName) {
+                strncpy(outSourceFile, line.FileName, maxFile - 1);
+                outSourceFile[maxFile - 1] = '\0';
+            }
+            if (outLineNum) {
+                *outLineNum = line.LineNumber;
+            }
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void wd_set_src_path(const char *path)
+{
+    if (path) {
+        strncpy(g_srcPath, path, sizeof(g_srcPath) - 1);
+        g_srcPath[sizeof(g_srcPath) - 1] = '\0';
+        if (g_symAvail && g_SymSetPath && g_symProc) {
+            g_SymSetPath(g_symProc, g_srcPath);
+        }
+    }
+}
+
+const char *wd_get_src_path(void)
+{
+    return g_srcPath;
 }
 
 /* ═══ PE header probe (shared by debug loop + compat scanner) ═══════════ */

@@ -56,6 +56,20 @@ typedef struct tagMODULEENTRY32 {
 BOOL WINAPI Module32First(HANDLE hSnapshot, LPMODULEENTRY32 lpme);
 BOOL WINAPI Module32Next (HANDLE hSnapshot, LPMODULEENTRY32 lpme);
 
+/* ── Thread enumeration ───────────────────────────────────────────────── */
+typedef struct tagTHREADENTRY32 {
+    DWORD   dwSize;
+    DWORD   cntUsage;
+    DWORD   th32ThreadID;
+    DWORD   th32OwnerProcessID;
+    LONG    tpBasePri;
+    LONG    tpDeltaPri;
+    DWORD   dwFlags;
+} THREADENTRY32, *PTHREADENTRY32, *LPTHREADENTRY32;
+
+BOOL WINAPI Thread32First(HANDLE hSnapshot, LPTHREADENTRY32 lpte);
+BOOL WINAPI Thread32Next (HANDLE hSnapshot, LPTHREADENTRY32 lpte);
+
 #ifdef __cplusplus
 }
 #endif
