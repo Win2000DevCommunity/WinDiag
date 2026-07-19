@@ -215,4 +215,27 @@ The multithreaded test suite (`wd_test_multithread.exe`) has been enhanced with 
 
 Builds are clean under standard compiler configurations (MSVC `/Od /Oy- /Zi` and MinGW `make`).
 
+---
+
+## ⚖️ How WINDIAG Compares to Legacy and Modern Tools
+
+WINDIAG offers a unique value proposition, especially for developers working in retro-computing, legacy software maintenance, or security research. Below is a comparison of WINDIAG against official Microsoft and third-party tools:
+
+| Feature / Capability | WINDIAG | WinDbg | Dr. Watson | Dependency Walker | AppVerifier |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Windows 2000+ Compatibility** | **Yes** (Native C89) | No (Modern requires .NET/Win10+) | Yes (Legacy only) | Yes (Legacy only) | No (Requires modern OS) |
+| **Interactive CLI & GUI** | **Yes** (Retro Phosphor CRT UI) | Yes (Modern ribbon UI) | No (Non-interactive) | No (Static-only UI) | No (Configuration UI only) |
+| **Zero-Source Diagnostics** | **Yes** (Deep analysis, disassembly, and stack walk) | Yes | Yes (Limited) | No | No (Kernel logs only) |
+| **API Hook & Integrity Scanner**| **Yes** (Scans target memory for patches/hooks) | No | No | No | No |
+| **Static Compatibility Checks**  | **Yes** (Scans imports and manifest Vista+ symbols) | No | No | Yes | No |
+| **Rolling execution snapshot**   | **Yes** (Lock-free ring buffer execution history) | No | No | No | No |
+| **Resource Footprint**           | **Ultra-Light** (< 200 KB, zero runtime dependencies) | Heavy | Light | Light | Heavy |
+
+### Key Advantages:
+1. **Zero-Source Diagnostics**: Even without source code or local symbol packages (`PDB`), WINDIAG decodes raw memory accesses, disassembles the faulting instruction, lists registers, and resolves exported DLL symbols (e.g. `ntdll.dll!strcat+0x89`) so you can identify "bad calls" and their calling origins instantly.
+2. **Combination of Static & Dynamic Analysis**: Unlike traditional tools that are either debuggers (WinDbg) or static scanners (Dependency Walker), WINDIAG lets you statically check an executable's compatibility beforehand *and* debug it dynamically on the fly.
+3. **Advanced Anti-Tampering & Integrity Checking**: WINDIAG scans memory pages to detect if APIs have been hooked or patched (often by antivirus software, debuggers, or hooks), a feature not natively present in other debuggers.
+4. **Pre-Crash Flight Recorder (`-deepsnap`)**: Tracks thread creation, library loadings, and first-chance exceptions in a high-speed lock-free circular buffer, allowing you to view the events leading right up to a crash.
+
+
 
