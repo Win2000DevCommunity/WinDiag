@@ -25,7 +25,7 @@ CFLAGS   = -std=c89 -pedantic -Wall -Wextra -Wno-long-long \
 
 # Common backend shared by both front ends
 COMMON_SRCS = src/wd_backend.c src/wd_events.c src/wd_debug.c src/wd_compat.c src/wd_disasm.c \
-              src/wd_apichk.c src/wd_history.c src/wd_deepsnap.c src/wd_analyze.c
+              src/wd_apichk.c src/wd_history.c src/wd_deepsnap.c src/wd_analyze.c src/wd_network.c
 COMMON_OBJS = $(COMMON_SRCS:.c=.o)
 
 CLI_SRCS = src/wd_cli_main.c
@@ -40,7 +40,7 @@ GUI_OBJS = $(GUI_SRCS:.c=.o)
 # wd_backend.c, because the exact entry points available in dbghelp.dll
 # vary by Windows version and installed Debugging Tools package; symbol
 # resolution degrades gracefully to module+offset when it's unavailable.
-LIBS_COMMON = -lkernel32 -ladvapi32 -lpsapi
+LIBS_COMMON = -lkernel32 -ladvapi32 -lpsapi -lws2_32
 LIBS_GUI    = -luser32 -lgdi32 -lcomdlg32 -lshell32 -lcomctl32
 
 .PHONY: all clean

@@ -15,6 +15,7 @@
 #include "../include/wd_compat.h"
 #include "../include/wd_deepsnap.h"
 #include "../include/wd_analyze.h"
+#include "../include/wd_network.h"
 #include "wd_disasm.h"
 
 /* ═══ Process list (GUI-local, distinct from the debug target) ═════════ */
@@ -22,13 +23,22 @@ static PROC_ENTRY g_procs[MAX_PROCS];
 static int        g_procCount  = 0;
 static int        g_procSel    = -1;
 static int        g_procScroll = 0;
-static PROC_ENTRY g_allProcs[MAX_PROCS];
-static int        g_allProcCount = 0;
+PROC_ENTRY g_allProcs[MAX_PROCS];
+int        g_allProcCount = 0;
 
 /* ═══ Visible log lines (drained copy of the shared ring buffer) ═══════ */
 static EVT g_visible[MAX_VISIBLE];
 static int g_visCount = 0;
 static int g_scrollOff = 0;
+
+/* ═══ Log selection state for copy ══════════════════════════════════════ */
+static int g_selStartLine = -1;
+static int g_selEndLine   = -1;
+static int g_selDragging  = 0;
+
+/* ═══ Remote debug state (received from Agent via network) ═════════════ */
+NET_DEBUG_STATE g_netDebugState;
+BOOL            g_netHasContext = FALSE;
 
 static int  g_alertFlash = 0;
 static UINT g_alertTimer = 0;
@@ -53,9 +63,9 @@ static COLORREF g_col_sel_bg     = RGB(20,  60,  20);
 static int      g_drawScanlines  = 1;
 
 /* ═══ Window handles ════════════════════════════════════════════════════ */
-static HWND g_hWnd        = NULL;
-static HWND g_hProcList   = NULL;
-static HWND g_hLogArea    = NULL;
+HWND g_hWnd        = NULL;
+HWND g_hProcList   = NULL;
+HWND g_hLogArea    = NULL;
 static HWND g_hScrollbar  = NULL;
 static HWND g_hStatus     = NULL;
 static HWND g_hBtnLaunch  = NULL;
@@ -66,11 +76,12 @@ static HWND g_hBtnSave    = NULL;
 static HWND g_hBtnRefresh = NULL;
 static HWND g_hBtnCheck   = NULL;   /* NEW: static compatibility scan */
 static HWND g_hBtnSettings = NULL;  /* NEW: settings button */
+static HWND g_hBtnRemote   = NULL;  /* NEW: remote connection button */
 static HWND g_hBtnGo       = NULL;
 static HWND g_hBtnStep     = NULL;
 static HWND g_hBtnPause    = NULL;
 static HWND g_hBtnAddBP    = NULL;
-static HWND g_hDebugPanel  = NULL;
+HWND g_hDebugPanel  = NULL;
 static HWND g_hChkVerbose = NULL;
 static HWND g_hChkEvtLog  = NULL;
 static HWND g_hChkFirstChance = NULL;
@@ -87,7 +98,7 @@ static HFONT g_hFontUI    = NULL;
 static HFONT g_hFontTitle = NULL;
 static int   g_charW = 8, g_charH = 14;
 
-#define BTN_COUNT 12
+#define BTN_COUNT 13
 static HWND g_btns[BTN_COUNT];
 static int  g_btnHover[BTN_COUNT];
 
@@ -96,7 +107,7 @@ static void     refresh_proc_list(void);
 static void     do_layout(void);
 static void     open_launch_dialog(void);
 static void     open_bp_manager_dialog(void);
-static void     execute_gui_command(const char *cmd);
+void            execute_gui_command(const char *cmd);
 static void     open_check_dialog(void);
 static void     save_log(void);
 static void     update_scrollbar(void);
@@ -104,6 +115,14 @@ static COLORREF evt_color(EVT_TYPE t);
 static LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
 static void     apply_theme_preset(int index);
 static void     apply_custom_colors(void);
+void            apply_proc_filter(void);
+static void     copy_selected_log(void);
+static void     load_settings(void);
+static void     save_settings(void);
+static void     save_cmd_history(void);
+static void     load_cmd_history(void);
+static void     open_remote_dialog(void);
+static void     open_remote_launch_dialog(void);
 
 /* ═══════════════════════════════════════════════════════════════════════
    PAINTING — COLOUR HELPER
@@ -330,6 +349,17 @@ static void paint_log(HDC hdc, RECT *rc)
         row.left = rc->left; row.right = rc->right;
         row.top = y; row.bottom = y + rh;
 
+        /* Selection highlight */
+        if (g_selStartLine >= 0 && g_selEndLine >= 0) {
+            int smin = g_selStartLine < g_selEndLine ? g_selStartLine : g_selEndLine;
+            int smax = g_selStartLine > g_selEndLine ? g_selStartLine : g_selEndLine;
+            if (i >= smin && i <= smax) {
+                HBRUSH sel = CreateSolidBrush(g_col_sel_bg);
+                FillRect(hdc, &row, sel);
+                DeleteObject(sel);
+            }
+        }
+
         if (e->type == EVT_SEP) {
             HPEN sp  = CreatePen(PS_DOT, 1, g_col_border);
             HPEN op2 = (HPEN)SelectObject(hdc, sp);
@@ -513,7 +543,7 @@ static const char *str_istr(const char *haystack, const char *needle)
     return NULL;
 }
 
-static void apply_proc_filter(void)
+void apply_proc_filter(void)
 {
     char filter[128];
     int i;
@@ -546,6 +576,12 @@ static void refresh_proc_list(void)
 {
     HANDLE         snap;
     PROCESSENTRY32 pe;
+    DWORD          prevSelectedPid = 0;
+    int            i;
+
+    if (g_procSel >= 0 && g_procSel < g_procCount) {
+        prevSelectedPid = g_procs[g_procSel].pid;
+    }
 
     g_allProcCount = 0;
     snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -564,6 +600,17 @@ static void refresh_proc_list(void)
     }
     CloseHandle(snap);
     apply_proc_filter();
+
+    /* Restore selection by PID */
+    if (prevSelectedPid != 0) {
+        g_procSel = -1;
+        for (i = 0; i < g_procCount; i++) {
+            if (g_procs[i].pid == prevSelectedPid) {
+                g_procSel = i;
+                break;
+            }
+        }
+    }
 }
 
 /* ═══════════════════════════════════════════════════════════════════════
@@ -580,8 +627,6 @@ static void do_layout(void)
 
     {
         int bx = 350, by = 6, bw = 82, bh = 28, gap = 5;
-        int rowEnd;
-        int chkX, chkRightAligned;
 
         if (g_hBtnLaunch)  MoveWindow(g_hBtnLaunch,  bx, by, bw, bh, TRUE); bx += bw + gap;
         if (g_hBtnAttach)  MoveWindow(g_hBtnAttach,  bx, by, bw, bh, TRUE); bx += bw + gap;
@@ -591,26 +636,11 @@ static void do_layout(void)
         if (g_hBtnSave)    MoveWindow(g_hBtnSave,    bx, by, 62, bh, TRUE); bx += 62 + gap;
         if (g_hBtnRefresh) MoveWindow(g_hBtnRefresh, bx, by, 82, bh, TRUE); bx += 82 + gap;
         if (g_hBtnSettings) MoveWindow(g_hBtnSettings, bx, by, 82, bh, TRUE); bx += 82 + gap;
+        if (g_hBtnRemote)  MoveWindow(g_hBtnRemote,  bx, by, 82, bh, TRUE); bx += 82 + gap;
         if (g_hBtnGo)      MoveWindow(g_hBtnGo,      bx, by, 50, bh, TRUE); bx += 50 + gap;
         if (g_hBtnStep)    MoveWindow(g_hBtnStep,    bx, by, 60, bh, TRUE); bx += 60 + gap;
         if (g_hBtnPause)   MoveWindow(g_hBtnPause,   bx, by, 60, bh, TRUE); bx += 60 + gap;
         if (g_hBtnAddBP)   MoveWindow(g_hBtnAddBP,   bx, by, 90, bh, TRUE); bx += 90;
-        rowEnd = bx;
-
-        /* Prefer right-aligned checkboxes (matches the original look on a
-           normally-sized window), but never let them start to the left of
-           the button row's actual right edge - at narrow widths, follow
-           the buttons instead of overlapping them. */
-        chkRightAligned = W - 310;
-        chkX = (chkRightAligned > rowEnd + 12) ? chkRightAligned : rowEnd + 12;
-
-        if (g_hChkVerbose) MoveWindow(g_hChkVerbose, chkX, by + 2, 75, 22, TRUE);
-        chkX += 80;
-        if (g_hChkEvtLog)  MoveWindow(g_hChkEvtLog,  chkX, by + 2, 85, 22, TRUE);
-        chkX += 90;
-        if (g_hChkFirstChance) MoveWindow(g_hChkFirstChance, chkX, by + 2, 115, 22, TRUE);
-        chkX += 120;
-        if (g_hChkDeepSnap) MoveWindow(g_hChkDeepSnap, chkX, by + 2, 110, 22, TRUE);
     }
 
     lx = PANEL_PAD; ly = TOOLBAR_H + PANEL_PAD;
@@ -684,20 +714,126 @@ static LRESULT CALLBACK ProcListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (idx >= 0 && idx < g_procCount) { g_procSel = idx; InvalidateRect(hwnd, NULL, FALSE); }
         return 0;
     }
+    case WM_RBUTTONDOWN: {
+        RECT rc; int rh = g_charH + 2, hdh = rh + 4;
+        int  y = (int)(short)HIWORD(lp);
+        int  idx = (y - hdh) / rh + g_procScroll;
+        GetClientRect(hwnd, &rc);
+        if (idx >= 0 && idx < g_procCount) {
+            POINT pt;
+            HMENU hMenu;
+            int   cmd;
+            DWORD pid = g_procs[idx].pid;
+            char  procName[MAX_PATH];
+            char  menuStr[256];
+
+            g_procSel = idx;
+            InvalidateRect(hwnd, NULL, FALSE);
+
+            strncpy(procName, g_procs[idx].name, MAX_PATH - 1);
+            procName[MAX_PATH - 1] = '\0';
+
+            pt.x = (int)(short)LOWORD(lp);
+            pt.y = (int)(short)HIWORD(lp);
+            ClientToScreen(hwnd, &pt);
+
+            hMenu = CreatePopupMenu();
+            _snprintf(menuStr, sizeof(menuStr), "Attach Debugger to %s (PID %lu)", procName, pid);
+            AppendMenuA(hMenu, MF_STRING | (wd_appState != APP_RUNNING || g_netConnected ? MF_ENABLED : MF_GRAYED), 101, menuStr);
+            AppendMenuA(hMenu, MF_SEPARATOR, 0, NULL);
+            _snprintf(menuStr, sizeof(menuStr), "End Process (Kill %s - PID %lu)", procName, pid);
+            AppendMenuA(hMenu, MF_STRING, 102, menuStr);
+            AppendMenuA(hMenu, MF_STRING, 103, "Copy PID to Clipboard");
+
+            cmd = TrackPopupMenu(hMenu, TPM_RIGHTBUTTON | TPM_RETURNCMD, pt.x, pt.y, 0, hwnd, NULL);
+            DestroyMenu(hMenu);
+
+            if (cmd == 101) { /* Attach */
+                if (g_netRole == NET_ROLE_CONTROLLER && g_netConnected) {
+                    char msg[128];
+                    g_visCount = 0; g_scrollOff = 0;
+                    wd_push_sep();
+                    _snprintf(msg, sizeof(msg), "Attaching Remotely to PID %lu  (%s)...", pid, procName);
+                    wd_push_event(EVT_INFO, msg);
+                    wd_push_sep();
+                    wd_net_send_cmd(PKT_CMD_ATTACH, &pid, sizeof(pid));
+                } else if (wd_appState != APP_RUNNING) {
+                    char msg[128];
+                    wd_exCount = 0; wd_dllCount = 0; wd_dbgStrCount = 0;
+                    g_visCount = 0; g_scrollOff = 0;
+                    wd_mod_reset();
+                    wd_push_sep();
+                    _snprintf(msg, sizeof(msg), "Attaching to PID %lu  (%s)", pid, procName);
+                    wd_push_event(EVT_INFO, msg);
+                    wd_push_sep();
+                    wd_start_monitoring_pid(pid);
+                    InvalidateRect(g_hWnd, NULL, FALSE);
+                }
+            } else if (cmd == 102) { /* Kill */
+                char logmsg[256];
+                HANDLE hProcToKill = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+                if (hProcToKill) {
+                    if (TerminateProcess(hProcToKill, 1)) {
+                        _snprintf(logmsg, sizeof(logmsg), "Terminated process %s (PID %lu)", procName, pid);
+                        wd_push_event(EVT_OK, logmsg);
+                    } else {
+                        _snprintf(logmsg, sizeof(logmsg), "Failed to terminate process %s (PID %lu): error %lu", procName, pid, GetLastError());
+                        wd_push_event(EVT_FATAL, logmsg);
+                    }
+                    CloseHandle(hProcToKill);
+                } else {
+                    _snprintf(logmsg, sizeof(logmsg), "Cannot open process %s (PID %lu) for termination: error %lu", procName, pid, GetLastError());
+                    wd_push_event(EVT_FATAL, logmsg);
+                }
+                refresh_proc_list();
+                InvalidateRect(hwnd, NULL, FALSE);
+            } else if (cmd == 103) { /* Copy PID */
+                if (OpenClipboard(hwnd)) {
+                    char pidStr[32];
+                    HGLOBAL hMem;
+                    EmptyClipboard();
+                    _snprintf(pidStr, sizeof(pidStr), "%lu", pid);
+                    hMem = GlobalAlloc(GMEM_MOVEABLE, strlen(pidStr) + 1);
+                    if (hMem) {
+                        char *pMem = (char *)GlobalLock(hMem);
+                        if (pMem) {
+                            strcpy(pMem, pidStr);
+                            GlobalUnlock(hMem);
+                            SetClipboardData(CF_TEXT, hMem);
+                        }
+                    }
+                    CloseClipboard();
+                    wd_push_event(EVT_INFO, "PID copied to clipboard.");
+                }
+            }
+        }
+        return 0;
+    }
     case WM_LBUTTONDBLCLK:
-        if (g_procSel >= 0 && g_procSel < g_procCount && wd_appState == APP_IDLE) {
+        if (g_procSel >= 0 && g_procSel < g_procCount) {
             DWORD pid = g_procs[g_procSel].pid;
-            char  msg[128];
-            wd_exCount = 0; wd_dllCount = 0; wd_dbgStrCount = 0;
-            g_visCount = 0; g_scrollOff = 0;
-            wd_mod_reset();
-            wd_push_sep();
-            _snprintf(msg, sizeof(msg), "Attaching to PID %lu  (%s)",
-                      pid, g_procs[g_procSel].name);
-            wd_push_event(EVT_INFO, msg);
-            wd_push_sep();
-            wd_start_monitoring_pid(pid);
-            InvalidateRect(g_hWnd, NULL, FALSE);
+            if (g_netRole == NET_ROLE_CONTROLLER && g_netConnected) {
+                char  msg[128];
+                g_visCount = 0; g_scrollOff = 0;
+                wd_push_sep();
+                _snprintf(msg, sizeof(msg), "Attaching Remotely to PID %lu  (%s)...",
+                          pid, g_procs[g_procSel].name);
+                wd_push_event(EVT_INFO, msg);
+                wd_push_sep();
+                wd_net_send_cmd(PKT_CMD_ATTACH, &pid, sizeof(pid));
+            } else if (wd_appState != APP_RUNNING) {
+                char  msg[128];
+                wd_exCount = 0; wd_dllCount = 0; wd_dbgStrCount = 0;
+                g_visCount = 0; g_scrollOff = 0;
+                wd_mod_reset();
+                wd_push_sep();
+                _snprintf(msg, sizeof(msg), "Attaching to PID %lu  (%s)",
+                          pid, g_procs[g_procSel].name);
+                wd_push_event(EVT_INFO, msg);
+                wd_push_sep();
+                wd_start_monitoring_pid(pid);
+                InvalidateRect(g_hWnd, NULL, FALSE);
+            }
         }
         return 0;
     case WM_MOUSEWHEEL: {
@@ -934,6 +1070,9 @@ static LRESULT CALLBACK CmdEditSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPAR
                 }
                 g_cmdHistoryIndex = -1; /* Reset index */
 
+                /* Persist history to disk */
+                save_cmd_history();
+
                 execute_gui_command(buf);
                 SetWindowTextA(hwnd, "");
             }
@@ -1067,10 +1206,24 @@ static void dump_memory_dd_gui(DWORD addr, DWORD count)
     free(buf);
 }
 
-static void execute_gui_command(const char *cmd)
+void wd_net_send_visible_history(void)
+{
+    int i;
+    for (i = 0; i < g_visCount; i++) {
+        if (g_visible[i].type != EVT_SEP) {
+            wd_net_send_event(g_visible[i].type, g_visible[i].ts, g_visible[i].msg);
+        }
+    }
+}
+
+void execute_gui_command(const char *cmd)
 {
     char line[256];
-    strncpy(line, cmd, sizeof(line) - 1);
+    const char *start = cmd;
+    while (*start && isspace((unsigned char)*start)) {
+        start++;
+    }
+    strncpy(line, start, sizeof(line) - 1);
     line[sizeof(line) - 1] = '\0';
     
     {
@@ -1079,9 +1232,14 @@ static void execute_gui_command(const char *cmd)
             line[--len] = '\0';
         }
     }
+
+    if (g_netRole == NET_ROLE_CONTROLLER && g_netConnected) {
+        wd_net_send_cmd(PKT_CMD_EXEC_DBG, line, strlen(line));
+        return;
+    }
     
     if (strcmp(line, "g") == 0) {
-        if (wd_appState == APP_RUNNING && wd_isPaused) {
+        if ((wd_appState == APP_RUNNING || wd_hTargetProc != NULL) && wd_isPaused) {
             g_debugAction = ACTION_GO;
             SetEvent(g_hDebugContinueEvent);
             wd_push_event(EVT_INFO, "Command: Go");
@@ -1091,7 +1249,7 @@ static void execute_gui_command(const char *cmd)
             wd_push_event(EVT_WARN, "Target is not paused.");
         }
     } else if (strcmp(line, "s") == 0) {
-        if (wd_appState == APP_RUNNING && wd_isPaused) {
+        if ((wd_appState == APP_RUNNING || wd_hTargetProc != NULL) && wd_isPaused) {
             g_debugAction = ACTION_STEP;
             SetEvent(g_hDebugContinueEvent);
             wd_push_event(EVT_INFO, "Command: Step");
@@ -1101,7 +1259,7 @@ static void execute_gui_command(const char *cmd)
             wd_push_event(EVT_WARN, "Target is not paused.");
         }
     } else if (strcmp(line, "r") == 0) {
-        if (wd_appState == APP_RUNNING && g_dbgHasContext) {
+        if ((wd_appState == APP_RUNNING || wd_hTargetProc != NULL) && g_dbgHasContext) {
             char buf[128];
             wd_push_event(EVT_INFO, "--- CPU Registers ---");
             sprintf(buf, "EAX: %08lX  EBX: %08lX  ECX: %08lX  EDX: %08lX", g_dbgCtx.Eax, g_dbgCtx.Ebx, g_dbgCtx.Ecx, g_dbgCtx.Edx);
@@ -1114,7 +1272,7 @@ static void execute_gui_command(const char *cmd)
             wd_push_event(EVT_WARN, "No target context available.");
         }
     } else if (strncmp(line, "m ", 2) == 0) {
-        if (wd_appState == APP_RUNNING) {
+        if (wd_appState == APP_RUNNING || wd_hTargetProc != NULL) {
             DWORD addr = 0;
             DWORD length = 64;
             char *p = line + 2;
@@ -1163,7 +1321,7 @@ static void execute_gui_command(const char *cmd)
             wd_push_event(EVT_WARN, "No debug target running.");
         }
     } else if (strcmp(line, "dd") == 0 || strncmp(line, "dd ", 3) == 0) {
-        if (wd_appState == APP_RUNNING) {
+        if (wd_appState == APP_RUNNING || wd_hTargetProc != NULL) {
             DWORD addr = 0;
             DWORD count = 16;
             if (strcmp(line, "dd") == 0) {
@@ -1190,7 +1348,7 @@ static void execute_gui_command(const char *cmd)
             wd_push_event(EVT_WARN, "No debug target running.");
         }
     } else if (strcmp(line, "uf") == 0 || strncmp(line, "uf ", 3) == 0) {
-        if (wd_appState == APP_RUNNING) {
+        if (wd_appState == APP_RUNNING || wd_hTargetProc != NULL) {
             char sym[128];
             DWORD addr = 0;
             DWORD count = 10;
@@ -1250,10 +1408,8 @@ static void execute_gui_command(const char *cmd)
         } else {
             wd_push_event(EVT_WARN, "Invalid address.");
         }
-    } else if (strcmp(line, "!analyze") == 0 ||
-               strcmp(line, "!analyze -v") == 0 ||
-               strcmp(line, "!analyze --deep") == 0) {
-        if (wd_appState == APP_RUNNING) {
+    } else if (strncmp(line, "!analyze", 8) == 0 && (line[8] == '\0' || isspace((unsigned char)line[8]) || line[8] == '-')) {
+        if (wd_appState == APP_RUNNING || wd_hTargetProc != NULL) {
             int vb   = (strstr(line, "-v") || strstr(line, "--deep")) ? 1 : 0;
             int deep = strstr(line, "--deep") ? 1 : 0;
             EXCEPTION_RECORD *erPtr = g_lastExceptionValid ? &g_lastExceptionRecord : NULL;
@@ -1261,7 +1417,7 @@ static void execute_gui_command(const char *cmd)
         } else {
             wd_push_event(EVT_WARN, "No debug target running.");
         }
-    } else if (strncmp(line, "!srcpath", 8) == 0) {
+    } else if (strncmp(line, "!srcpath", 8) == 0 || strncmp(line, "!sympath", 8) == 0 || strncmp(line, ".sympath", 8) == 0) {
         const char *path = line + 8;
         while (*path == ' ' || *path == '\t') path++;
         /* Strip trailing whitespace/newline */
@@ -1274,16 +1430,16 @@ static void execute_gui_command(const char *cmd)
         }
         if (*path == '\0') {
             char buf[512];
-            _snprintf(buf, sizeof(buf), "Source search path: %s", wd_get_src_path());
+            _snprintf(buf, sizeof(buf), "Symbol/Source search path: %s", wd_get_src_path());
             wd_push_event(EVT_INFO, buf);
         } else {
             char buf[512];
             wd_set_src_path(path);
-            _snprintf(buf, sizeof(buf), "Source search path set to: %s", wd_get_src_path());
+            _snprintf(buf, sizeof(buf), "Symbol/Source search path set to: %s", wd_get_src_path());
             wd_push_event(EVT_INFO, buf);
         }
     } else {
-        wd_push_event(EVT_WARN, "Unknown GUI command. Supported: g, s, r, m, dd, uf, b, d, !analyze, !analyze -v, !analyze --deep, !srcpath");
+        wd_push_event(EVT_WARN, "Unknown GUI command. Supported: g, s, r, m, dd, uf, b, d, !analyze, !analyze -v, !analyze --deep, !srcpath, !sympath");
     }
 }
 
@@ -1370,7 +1526,27 @@ static LRESULT CALLBACK DebugPanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         SetBkMode(hdc, TRANSPARENT);
         SelectObject(hdc, g_hFontMono);
 
-        if (wd_appState == APP_RUNNING && g_dbgHasContext) {
+        /* --- Column 1: Registers --- */
+        if (g_netRole == NET_ROLE_CONTROLLER && g_netConnected) {
+            if (g_netHasContext) {
+                char buf[128];
+                int y = 10;
+                SetTextColor(hdc, g_col_bright);
+                sprintf(buf, "EAX: %08lX", g_netDebugState.eax); TextOutA(hdc, 15, y, buf, strlen(buf)); y += 16;
+                sprintf(buf, "EBX: %08lX", g_netDebugState.ebx); TextOutA(hdc, 15, y, buf, strlen(buf)); y += 16;
+                sprintf(buf, "ECX: %08lX", g_netDebugState.ecx); TextOutA(hdc, 15, y, buf, strlen(buf)); y += 16;
+                sprintf(buf, "EDX: %08lX", g_netDebugState.edx); TextOutA(hdc, 15, y, buf, strlen(buf)); y += 16;
+                sprintf(buf, "ESI: %08lX", g_netDebugState.esi); TextOutA(hdc, 15, y, buf, strlen(buf)); y += 16;
+                sprintf(buf, "EDI: %08lX", g_netDebugState.edi); TextOutA(hdc, 15, y, buf, strlen(buf)); y += 16;
+                sprintf(buf, "ESP: %08lX", g_netDebugState.esp); TextOutA(hdc, 15, y, buf, strlen(buf)); y += 16;
+                sprintf(buf, "EBP: %08lX", g_netDebugState.ebp); TextOutA(hdc, 15, y, buf, strlen(buf)); y += 16;
+                sprintf(buf, "EIP: %08lX", g_netDebugState.eip); TextOutA(hdc, 15, y, buf, strlen(buf)); y += 16;
+                sprintf(buf, "EFL: %08lX", g_netDebugState.eflags); TextOutA(hdc, 15, y, buf, strlen(buf)); y += 16;
+            } else {
+                SetTextColor(hdc, g_col_dim);
+                TextOutA(hdc, 15, 10, "No remote target.", 17);
+            }
+        } else if (wd_appState == APP_RUNNING && g_dbgHasContext) {
             char buf[128];
             int y = 10;
 
@@ -1394,7 +1570,25 @@ static LRESULT CALLBACK DebugPanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             }
         }
 
-        if (wd_appState == APP_RUNNING && g_dbgHasContext) {
+        /* --- Column 2: Disassembly --- */
+        if (g_netRole == NET_ROLE_CONTROLLER && g_netConnected) {
+            if (g_netHasContext && g_netDebugState.disasmCount > 0) {
+                DWORD d;
+                int y = 10;
+                for (d = 0; d < g_netDebugState.disasmCount; d++) {
+                    if (g_netDebugState.disasmAddr[d] == g_netDebugState.eip) {
+                        SetTextColor(hdc, g_col_bright);
+                    } else {
+                        SetTextColor(hdc, g_col_phosphor);
+                    }
+                    TextOutA(hdc, div1 + 15, y, g_netDebugState.disasmLines[d], strlen(g_netDebugState.disasmLines[d]));
+                    y += 18;
+                }
+            } else {
+                SetTextColor(hdc, g_col_dim);
+                TextOutA(hdc, div1 + 15, 10, "Disassembly view unavailable.", 29);
+            }
+        } else if (wd_appState == APP_RUNNING && g_dbgHasContext) {
             BYTE codeBuf[128];
             SIZE_T nr;
             DWORD_PTR startAddr;
@@ -1469,7 +1663,25 @@ static LRESULT CALLBACK DebugPanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             TextOutA(hdc, div1 + 15, 10, "Disassembly view unavailable.", 29);
         }
 
-        if (wd_appState == APP_RUNNING && g_dbgHasContext) {
+        /* --- Column 3: Stack --- */
+        if (g_netRole == NET_ROLE_CONTROLLER && g_netConnected) {
+            if (g_netHasContext && g_netDebugState.hasStack) {
+                int i, sy = 10;
+                SetTextColor(hdc, g_col_bright);
+                TextOutA(hdc, div2 + 15, sy, "STACK DUMP (ESP):", 17);
+                sy += 20;
+                SetTextColor(hdc, g_col_phosphor);
+                for (i = 0; i < 10; i++) {
+                    char sbuf[128];
+                    sprintf(sbuf, "ESP+%02X: %08lX", i * 4, g_netDebugState.stackVal[i]);
+                    TextOutA(hdc, div2 + 15, sy, sbuf, strlen(sbuf));
+                    sy += 18;
+                }
+            } else {
+                SetTextColor(hdc, g_col_dim);
+                TextOutA(hdc, div2 + 15, 10, "Stack view unavailable.", 23);
+            }
+        } else if (wd_appState == APP_RUNNING && g_dbgHasContext) {
             DWORD stackVal[10];
             SIZE_T nr;
             DWORD espVal = g_dbgCtx.Esp;
@@ -1519,6 +1731,82 @@ static LRESULT CALLBACK LogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         EndPaint(hwnd, &ps);
         return 0;
     }
+    case WM_LBUTTONDOWN: {
+        RECT rc;
+        int rh = g_charH + 1;
+        int y = (int)(short)HIWORD(lp);
+        int vis, startIdx, idx;
+        GetClientRect(hwnd, &rc);
+        vis = (rc.bottom - rc.top) / rh;
+        startIdx = g_visCount - vis - g_scrollOff;
+        if (startIdx < 0) startIdx = 0;
+        idx = startIdx + y / rh;
+        if (idx >= g_visCount) idx = g_visCount - 1;
+        g_selStartLine = idx;
+        g_selEndLine = idx;
+        g_selDragging = 1;
+        SetCapture(hwnd);
+        InvalidateRect(hwnd, NULL, FALSE);
+        return 0;
+    }
+    case WM_MOUSEMOVE: {
+        if (g_selDragging) {
+            RECT rc;
+            int rh = g_charH + 1;
+            int y = (int)(short)HIWORD(lp);
+            int vis, startIdx, idx;
+            GetClientRect(hwnd, &rc);
+            vis = (rc.bottom - rc.top) / rh;
+            startIdx = g_visCount - vis - g_scrollOff;
+            if (startIdx < 0) startIdx = 0;
+            idx = startIdx + y / rh;
+            if (idx < 0) idx = 0;
+            if (idx >= g_visCount) idx = g_visCount - 1;
+            g_selEndLine = idx;
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
+        return 0;
+    }
+    case WM_LBUTTONUP: {
+        if (g_selDragging) {
+            g_selDragging = 0;
+            ReleaseCapture();
+        }
+        return 0;
+    }
+    case WM_RBUTTONUP: {
+        HMENU hMenu = CreatePopupMenu();
+        POINT pt;
+        pt.x = LOWORD(lp); pt.y = HIWORD(lp);
+        ClientToScreen(hwnd, &pt);
+        AppendMenuA(hMenu, MF_STRING, 1, "Copy Selection  (Ctrl+C)");
+        AppendMenuA(hMenu, MF_STRING, 2, "Select All");
+        if (g_selStartLine < 0) EnableMenuItem(hMenu, 1, MF_GRAYED);
+        {
+            int cmd = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, NULL);
+            if (cmd == 1) {
+                copy_selected_log();
+            } else if (cmd == 2) {
+                g_selStartLine = 0;
+                g_selEndLine = g_visCount - 1;
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+        }
+        DestroyMenu(hMenu);
+        return 0;
+    }
+    case WM_KEYDOWN:
+        if (wp == 'C' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+            copy_selected_log();
+            return 0;
+        }
+        if (wp == 'A' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+            g_selStartLine = 0;
+            g_selEndLine = g_visCount - 1;
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        }
+        break;
     case WM_MOUSEWHEEL: {
         int delta = (short)HIWORD(wp);
         g_scrollOff += delta / 120;
@@ -1558,6 +1846,12 @@ static LRESULT CALLBACK StatusProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 #define IDC_CHK_SCANLINES  1005
 #define IDC_BTN_OK         1006
 #define IDC_BTN_CANCEL     1007
+#define IDC_CHK_VERBOSE    1008
+#define IDC_CHK_EVTLOG     1009
+#define IDC_CHK_FIRSTCHANCE 1010
+#define IDC_CHK_DEEPSNAP   1011
+#define IDC_RAD_PAUSE_ON_ATTACH  1012
+#define IDC_RAD_AUTOGO_ON_ATTACH 1013
 
 static HWND g_hSettingsWnd = NULL;
 static HWND g_hComboTheme = NULL;
@@ -1565,6 +1859,8 @@ static HWND g_hBtnChooseBg = NULL;
 static HWND g_hBtnChooseTxt = NULL;
 static HWND g_hBtnChooseBdr = NULL;
 static HWND g_hChkScanlines = NULL;
+static HWND g_hRadPauseOnAttach = NULL;
+static HWND g_hRadAutoGoOnAttach = NULL;
 
 static COLORREF b_col_bg;
 static COLORREF b_col_panel;
@@ -1688,6 +1984,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
     switch (msg) {
     case WM_CREATE: {
         HWND lblTheme;
+        HWND grpOptions;
         
         lblTheme = CreateWindowA("STATIC", "Theme Preset:", WS_CHILD | WS_VISIBLE,
             15, 15, 100, 20, hwnd, NULL, GetModuleHandleA(NULL), NULL);
@@ -1736,19 +2033,67 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
             EnableWindow(g_hBtnChooseBdr, isCustom);
         }
 
+        grpOptions = CreateWindowA("BUTTON", "General Options", 
+            WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
+            15, 140, 290, 135, hwnd, NULL, GetModuleHandleA(NULL), NULL);
+        SendMessageA(grpOptions, WM_SETFONT, (WPARAM)g_hFontUI, 0);
+
         g_hChkScanlines = CreateWindowA("BUTTON", "Draw CRT Scanlines", 
             WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-            15, 140, 200, 20, hwnd, (HMENU)IDC_CHK_SCANLINES, GetModuleHandleA(NULL), NULL);
+            30, 160, 200, 18, hwnd, (HMENU)IDC_CHK_SCANLINES, GetModuleHandleA(NULL), NULL);
         SendMessageA(g_hChkScanlines, WM_SETFONT, (WPARAM)g_hFontUI, 0);
         SendMessageA(g_hChkScanlines, BM_SETCHECK, g_drawScanlines ? BST_CHECKED : BST_UNCHECKED, 0);
+
+        g_hChkVerbose = CreateWindowA("BUTTON", "Verbose Output", 
+            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+            30, 182, 200, 18, hwnd, (HMENU)IDC_CHK_VERBOSE, GetModuleHandleA(NULL), NULL);
+        SendMessageA(g_hChkVerbose, WM_SETFONT, (WPARAM)g_hFontUI, 0);
+        SendMessageA(g_hChkVerbose, BM_SETCHECK, wd_verbose ? BST_CHECKED : BST_UNCHECKED, 0);
+
+        g_hChkEvtLog = CreateWindowA("BUTTON", "Enable Event Log Monitoring", 
+            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+            30, 204, 200, 18, hwnd, (HMENU)IDC_CHK_EVTLOG, GetModuleHandleA(NULL), NULL);
+        SendMessageA(g_hChkEvtLog, WM_SETFONT, (WPARAM)g_hFontUI, 0);
+        SendMessageA(g_hChkEvtLog, BM_SETCHECK, wd_doEventLog ? BST_CHECKED : BST_UNCHECKED, 0);
+
+        g_hChkFirstChance = CreateWindowA("BUTTON", "Log 1st Chance Exceptions", 
+            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+            30, 226, 200, 18, hwnd, (HMENU)IDC_CHK_FIRSTCHANCE, GetModuleHandleA(NULL), NULL);
+        SendMessageA(g_hChkFirstChance, WM_SETFONT, (WPARAM)g_hFontUI, 0);
+        SendMessageA(g_hChkFirstChance, BM_SETCHECK, wd_logFirstChance ? BST_CHECKED : BST_UNCHECKED, 0);
+
+        g_hChkDeepSnap = CreateWindowA("BUTTON", "Enable Deep Execution Snapshot", 
+            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+            30, 248, 250, 18, hwnd, (HMENU)IDC_CHK_DEEPSNAP, GetModuleHandleA(NULL), NULL);
+        SendMessageA(g_hChkDeepSnap, WM_SETFONT, (WPARAM)g_hFontUI, 0);
+        SendMessageA(g_hChkDeepSnap, BM_SETCHECK, wd_snap_is_enabled() ? BST_CHECKED : BST_UNCHECKED, 0);
+
+        {
+            HWND grpAttach = CreateWindowA("BUTTON", "Attach Behavior", 
+                WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
+                15, 285, 290, 68, hwnd, NULL, GetModuleHandleA(NULL), NULL);
+            SendMessageA(grpAttach, WM_SETFONT, (WPARAM)g_hFontUI, 0);
+
+            g_hRadPauseOnAttach = CreateWindowA("BUTTON", "Pause on Attach (Break at Entry)", 
+                WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | WS_GROUP,
+                30, 305, 260, 18, hwnd, (HMENU)IDC_RAD_PAUSE_ON_ATTACH, GetModuleHandleA(NULL), NULL);
+            SendMessageA(g_hRadPauseOnAttach, WM_SETFONT, (WPARAM)g_hFontUI, 0);
+            SendMessageA(g_hRadPauseOnAttach, BM_SETCHECK, wd_breakOnAttach ? BST_CHECKED : BST_UNCHECKED, 0);
+
+            g_hRadAutoGoOnAttach = CreateWindowA("BUTTON", "Auto-Continue on Attach (Auto-Go)", 
+                WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
+                30, 327, 260, 18, hwnd, (HMENU)IDC_RAD_AUTOGO_ON_ATTACH, GetModuleHandleA(NULL), NULL);
+            SendMessageA(g_hRadAutoGoOnAttach, WM_SETFONT, (WPARAM)g_hFontUI, 0);
+            SendMessageA(g_hRadAutoGoOnAttach, BM_SETCHECK, wd_breakOnAttach ? BST_UNCHECKED : BST_CHECKED, 0);
+        }
 
         {
             HWND btnOk = CreateWindowA("BUTTON", "OK", 
                 WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
-                110, 175, 90, 28, hwnd, (HMENU)IDC_BTN_OK, GetModuleHandleA(NULL), NULL);
+                100, 365, 95, 28, hwnd, (HMENU)IDC_BTN_OK, GetModuleHandleA(NULL), NULL);
             HWND btnCancel = CreateWindowA("BUTTON", "Cancel", 
                 WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                210, 175, 90, 28, hwnd, (HMENU)IDC_BTN_CANCEL, GetModuleHandleA(NULL), NULL);
+                210, 365, 95, 28, hwnd, (HMENU)IDC_BTN_CANCEL, GetModuleHandleA(NULL), NULL);
             SendMessageA(btnOk, WM_SETFONT, (WPARAM)g_hFontUI, 0);
             SendMessageA(btnCancel, WM_SETFONT, (WPARAM)g_hFontUI, 0);
         }
@@ -1811,7 +2156,13 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
             }
         }
         else if (id == IDC_BTN_OK) {
+            wd_verbose = (SendMessageA(g_hChkVerbose, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            wd_doEventLog = (SendMessageA(g_hChkEvtLog, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            wd_logFirstChance = (SendMessageA(g_hChkFirstChance, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            wd_breakOnAttach = (SendMessageA(g_hRadPauseOnAttach, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            wd_snap_enable(SendMessageA(g_hChkDeepSnap, BM_GETCHECK, 0, 0) == BST_CHECKED);
             g_drawScanlines = (SendMessageA(g_hChkScanlines, BM_GETCHECK, 0, 0) == BST_CHECKED);
+
             EnableWindow(g_hWnd, TRUE);
             SetFocus(g_hWnd);
             DestroyWindow(hwnd);
@@ -1888,6 +2239,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
 #define ID_BTN_REFRESH  105
 #define ID_BTN_CHECK    109   /* NEW */
 #define ID_BTN_SETTINGS 110   /* NEW Settings button ID */
+#define ID_BTN_REMOTE   120   /* NEW Remote sync button ID */
 #define ID_CHK_VERBOSE  106
 #define ID_CHK_EVTLOG   107
 #define ID_SCROLLBAR    108
@@ -1984,6 +2336,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         g_hBtnSettings = CreateWindowA("BUTTON", "Settings",
             WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd,
             (HMENU)ID_BTN_SETTINGS, wc.hInstance, NULL);
+        g_hBtnRemote = CreateWindowA("BUTTON", "Remote",
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd,
+            (HMENU)ID_BTN_REMOTE, wc.hInstance, NULL);
         g_hBtnGo = CreateWindowA("BUTTON", "Go",
             WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd,
             (HMENU)ID_BTN_GO, wc.hInstance, NULL);
@@ -1997,38 +2352,19 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd,
             (HMENU)ID_BTN_ADDBP, wc.hInstance, NULL);
 
-        g_hChkVerbose = CreateWindowA("BUTTON", "Verbose",
-            WS_CHILD | WS_VISIBLE | BS_CHECKBOX, 0, 0, 0, 0, hwnd,
-            (HMENU)ID_CHK_VERBOSE, wc.hInstance, NULL);
-        g_hChkEvtLog = CreateWindowA("BUTTON", "Event Log",
-            WS_CHILD | WS_VISIBLE | BS_CHECKBOX, 0, 0, 0, 0, hwnd,
-            (HMENU)ID_CHK_EVTLOG, wc.hInstance, NULL);
-        g_hChkFirstChance = CreateWindowA("BUTTON", "Log 1st Chance",
-            WS_CHILD | WS_VISIBLE | BS_CHECKBOX, 0, 0, 0, 0, hwnd,
-            (HMENU)ID_CHK_FIRSTCHANCE, wc.hInstance, NULL);
-        g_hChkDeepSnap = CreateWindowA("BUTTON", "Deep Snapshot",
-            WS_CHILD | WS_VISIBLE | BS_CHECKBOX, 0, 0, 0, 0, hwnd,
-            (HMENU)ID_CHK_DEEPSNAP, wc.hInstance, NULL);
-        SendMessageA(g_hChkEvtLog, BM_SETCHECK, BST_CHECKED, 0);
-        SendMessageA(g_hChkVerbose, BM_SETCHECK, BST_UNCHECKED, 0);
-        SendMessageA(g_hChkFirstChance, BM_SETCHECK, BST_UNCHECKED, 0);
-        SendMessageA(g_hChkDeepSnap, BM_SETCHECK, BST_UNCHECKED, 0);
-        wd_doEventLog = 1;
-        wd_verbose    = 0;
-        wd_logFirstChance = 0;
-        wd_snap_enable(0);
+        /* Initialize Winsock */
+        wd_net_init();
 
-        SendMessageA(g_hChkVerbose, WM_SETFONT, (WPARAM)g_hFontUI, 0);
-        SendMessageA(g_hChkEvtLog,  WM_SETFONT, (WPARAM)g_hFontUI, 0);
-        SendMessageA(g_hChkFirstChance, WM_SETFONT, (WPARAM)g_hFontUI, 0);
-        SendMessageA(g_hChkDeepSnap, WM_SETFONT, (WPARAM)g_hFontUI, 0);
+        /* Load saved settings */
+        load_settings();
 
         g_btns[0] = g_hBtnLaunch;  g_btns[1] = g_hBtnAttach;
         g_btns[2] = g_hBtnDetach;  g_btns[3] = g_hBtnClear;
         g_btns[4] = g_hBtnSave;    g_btns[5] = g_hBtnRefresh;
         g_btns[6] = g_hBtnCheck;   g_btns[7] = g_hBtnSettings;
-        g_btns[8] = g_hBtnGo;      g_btns[9] = g_hBtnStep;
-        g_btns[10] = g_hBtnPause;  g_btns[11] = g_hBtnAddBP;
+        g_btns[8] = g_hBtnRemote;  g_btns[9] = g_hBtnGo;
+        g_btns[10] = g_hBtnStep;   g_btns[11] = g_hBtnPause;
+        g_btns[12] = g_hBtnAddBP;
 
         { int bi; for (bi = 0; bi < BTN_COUNT; bi++)
             SendMessageA(g_btns[bi], WM_SETFONT, (WPARAM)g_hFontUI, 0); }
@@ -2115,7 +2451,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         const char     *labels[BTN_COUNT] = {
             "Launch", "Attach", "Detach",
             "Clear", "Save", "Refresh", "Check File", "Settings",
-            "Go", "Step", "Pause", "BPs"
+            "Remote", "Go", "Step", "Pause", "BPs"
         };
         RECT rc2 = di->rcItem;
 
@@ -2156,7 +2492,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
             break;
         case ID_BTN_LAUNCH:
-            if (wd_appState == APP_IDLE || wd_appState == APP_STOPPED) {
+            if (g_netRole == NET_ROLE_CONTROLLER && g_netConnected) {
+                open_remote_launch_dialog();
+            } else if (wd_appState == APP_IDLE || wd_appState == APP_STOPPED) {
                 wd_exCount = 0; wd_dllCount = 0; wd_dbgStrCount = 0;
                 g_visCount = 0; g_scrollOff = 0;
                 wd_mod_reset();
@@ -2165,7 +2503,21 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
             break;
         case ID_BTN_ATTACH:
-            if (wd_appState == APP_IDLE) {
+            if (g_netRole == NET_ROLE_CONTROLLER && g_netConnected) {
+                if (g_procSel >= 0 && g_procSel < g_procCount) {
+                    DWORD pid = g_procs[g_procSel].pid;
+                    char  msg[128];
+                    g_visCount = 0; g_scrollOff = 0;
+                    wd_push_sep();
+                    _snprintf(msg, sizeof(msg), "Attaching Remotely to PID %lu  (%s)...",
+                              pid, g_procs[g_procSel].name);
+                    wd_push_event(EVT_INFO, msg);
+                    wd_push_sep();
+                    wd_net_send_cmd(PKT_CMD_ATTACH, &pid, sizeof(pid));
+                } else {
+                    wd_push_event(EVT_WARN, "Select a process from the list first.");
+                }
+            } else if (wd_appState != APP_RUNNING) {
                 if (g_procSel >= 0 && g_procSel < g_procCount) {
                     DWORD pid = g_procs[g_procSel].pid;
                     char  msg[128];
@@ -2186,12 +2538,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
             break;
         case ID_BTN_DETACH:
-            wd_stop_monitoring();
-            wd_push_sep();
-            wd_push_event(EVT_INFO, "Detached by user.");
-            wd_appState = APP_STOPPED;
-            InvalidateRect(hwnd, NULL, FALSE);
-            update_button_states();
+            if (g_netRole == NET_ROLE_CONTROLLER && g_netConnected) {
+                wd_net_send_cmd(PKT_CMD_DETACH, NULL, 0);
+                wd_push_event(EVT_INFO, "Requested remote Detach.");
+            } else {
+                wd_stop_monitoring();
+                wd_push_sep();
+                wd_push_event(EVT_INFO, "Detached by user.");
+                wd_appState = APP_STOPPED;
+                InvalidateRect(hwnd, NULL, FALSE);
+                update_button_states();
+            }
             break;
         case ID_BTN_CHECK:
             if (wd_appState == APP_IDLE || wd_appState == APP_STOPPED)
@@ -2208,13 +2565,20 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             save_log();
             break;
         case ID_BTN_REFRESH:
-            refresh_proc_list();
+            if (g_netRole == NET_ROLE_CONTROLLER && g_netConnected) {
+                wd_net_send_cmd(PKT_CMD_REQ_PROCS, NULL, 0);
+            } else {
+                refresh_proc_list();
+            }
+            break;
+        case ID_BTN_REMOTE:
+            open_remote_dialog();
             break;
         case ID_BTN_SETTINGS: {
             if (!g_hSettingsWnd) {
                 WNDCLASSA wc;
                 RECT mainRect;
-                int x, y, w = 330, h = 250;
+                int x, y, w = 330, h = 445;
 
                 b_col_bg = g_col_bg;
                 b_col_panel = g_col_panel;
@@ -2255,7 +2619,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             break;
         }
         case ID_BTN_GO:
-            if (wd_appState == APP_RUNNING && wd_isPaused) {
+            if (g_netRole == NET_ROLE_CONTROLLER && g_netConnected) {
+                wd_net_send_cmd(PKT_CMD_GO, NULL, 0);
+                wd_push_event(EVT_INFO, "Requested remote Go.");
+            } else if (wd_appState == APP_RUNNING && wd_isPaused) {
                 g_debugAction = ACTION_GO;
                 SetEvent(g_hDebugContinueEvent);
                 InvalidateRect(g_hDebugPanel, NULL, FALSE);
@@ -2263,7 +2630,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
             break;
         case ID_BTN_STEP:
-            if (wd_appState == APP_RUNNING && wd_isPaused) {
+            if (g_netRole == NET_ROLE_CONTROLLER && g_netConnected) {
+                wd_net_send_cmd(PKT_CMD_STEP, NULL, 0);
+                wd_push_event(EVT_INFO, "Requested remote Step.");
+            } else if (wd_appState == APP_RUNNING && wd_isPaused) {
                 g_debugAction = ACTION_STEP;
                 SetEvent(g_hDebugContinueEvent);
                 InvalidateRect(g_hDebugPanel, NULL, FALSE);
@@ -2271,32 +2641,20 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
             break;
         case ID_BTN_PAUSE:
-            if (wd_appState == APP_RUNNING && !wd_isPaused) {
+            if (g_netRole == NET_ROLE_CONTROLLER && g_netConnected) {
+                wd_net_send_cmd(PKT_CMD_PAUSE, NULL, 0);
+                wd_push_event(EVT_INFO, "Requested remote Pause.");
+            } else if (wd_appState == APP_RUNNING && !wd_isPaused) {
                 wd_debug_break_target();
                 update_button_states();
             }
             break;
         case ID_BTN_ADDBP:
-            open_bp_manager_dialog();
-            break;
-        case ID_CHK_VERBOSE:
-            wd_verbose = !wd_verbose;
-            SendMessageA(g_hChkVerbose, BM_SETCHECK, wd_verbose ? BST_CHECKED : BST_UNCHECKED, 0);
-            break;
-        case ID_CHK_EVTLOG:
-            wd_doEventLog = !wd_doEventLog;
-            SendMessageA(g_hChkEvtLog, BM_SETCHECK, wd_doEventLog ? BST_CHECKED : BST_UNCHECKED, 0);
-            break;
-        case ID_CHK_FIRSTCHANCE:
-            wd_logFirstChance = !wd_logFirstChance;
-            SendMessageA(g_hChkFirstChance, BM_SETCHECK, wd_logFirstChance ? BST_CHECKED : BST_UNCHECKED, 0);
-            break;
-        case ID_CHK_DEEPSNAP: {
-            int enabled = !wd_snap_is_enabled();
-            wd_snap_enable(enabled);
-            SendMessageA(g_hChkDeepSnap, BM_SETCHECK, enabled ? BST_CHECKED : BST_UNCHECKED, 0);
-            break;
-        }
+            if (g_netRole == NET_ROLE_CONTROLLER && g_netConnected) {
+                wd_push_event(EVT_WARN, "Use command bar: 'b <address>' or 'd <address>' for remote breakpoints.");
+            } else {
+                open_bp_manager_dialog();
+            }
         }
         return 0;
     }
@@ -2347,6 +2705,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (g_alertFlash <= 0) { g_alertFlash = 0; KillTimer(hwnd, ID_TIMER_FLASH); g_alertTimer = 0; }
             InvalidateRect(g_hLogArea, NULL, FALSE);
         } else if (wp == ID_TIMER_UPDATE) {
+            static int s_procRefreshTicks = 0;
+            s_procRefreshTicks++;
+            if (s_procRefreshTicks >= 10) { /* Refresh process list every ~1 second */
+                s_procRefreshTicks = 0;
+                refresh_proc_list();
+                if (g_hProcList) InvalidateRect(g_hProcList, NULL, FALSE);
+            }
+
             if (wd_ring_has_pending()) {
                 wd_drain_ring(g_visible, &g_visCount, MAX_VISIBLE);
                 InvalidateRect(g_hLogArea, NULL, FALSE);
@@ -2372,6 +2738,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         break;
 
     case WM_DESTROY:
+        save_settings();
+        wd_net_stop();
+        wd_net_cleanup();
         wd_stop_monitoring();
         KillTimer(hwnd, ID_TIMER_UPDATE);
         DeleteObject(g_hFontMono);
@@ -2382,6 +2751,429 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
     return DefWindowProcA(hwnd, msg, wp, lp);
+}
+
+
+
+static void copy_selected_log(void)
+{
+    int start = g_selStartLine;
+    int end = g_selEndLine;
+    int i;
+    int len = 0;
+    char *buf;
+    HGLOBAL hMem;
+
+    if (start == -1 || end == -1) return;
+    if (start > end) {
+        int tmp = start;
+        start = end;
+        end = tmp;
+    }
+
+    /* Calculate length */
+    for (i = start; i <= end; i++) {
+        if (g_visible[i].type != EVT_SEP) {
+            len += (int)strlen(g_visible[i].ts) + 3 + (int)strlen(g_visible[i].msg) + 2; /* "[ts] msg\r\n" */
+        } else {
+            len += 62; /* separator line */
+        }
+    }
+
+    if (len == 0) return;
+
+    hMem = GlobalAlloc(GMEM_MOVEABLE, len + 1);
+    if (!hMem) return;
+
+    buf = (char *)GlobalLock(hMem);
+    if (buf) {
+        char *p = buf;
+        for (i = start; i <= end; i++) {
+            if (g_visible[i].type != EVT_SEP) {
+                p += sprintf(p, "[%s] %s\r\n", g_visible[i].ts, g_visible[i].msg);
+            } else {
+                p += sprintf(p, "------------------------------------------------------------\r\n");
+            }
+        }
+        GlobalUnlock(hMem);
+
+        if (OpenClipboard(g_hWnd)) {
+            EmptyClipboard();
+            SetClipboardData(CF_TEXT, hMem);
+            CloseClipboard();
+        } else {
+            GlobalFree(hMem);
+        }
+    } else {
+        GlobalFree(hMem);
+    }
+}
+
+static void load_settings(void)
+{
+    char iniPath[MAX_PATH];
+    char tempPath[MAX_PATH];
+    int themeSel = 0;
+    
+    GetModuleFileNameA(NULL, iniPath, MAX_PATH);
+    {
+        char *dot = strrchr(iniPath, '.');
+        if (dot) strcpy(dot, ".ini");
+        else strcat(iniPath, ".ini");
+    }
+    
+    themeSel = GetPrivateProfileIntA("Settings", "Theme", 0, iniPath);
+    apply_theme_preset(themeSel);
+    
+    g_drawScanlines = GetPrivateProfileIntA("Settings", "DrawScanlines", 1, iniPath);
+    wd_verbose = GetPrivateProfileIntA("Settings", "Verbose", 0, iniPath);
+    wd_doEventLog = GetPrivateProfileIntA("Settings", "EventLog", 1, iniPath);
+    wd_logFirstChance = GetPrivateProfileIntA("Settings", "FirstChance", 0, iniPath);
+    wd_breakOnAttach = GetPrivateProfileIntA("Settings", "BreakOnAttach", 1, iniPath);
+    
+    {
+        int deep = GetPrivateProfileIntA("Settings", "DeepSnapshot", 0, iniPath);
+        wd_snap_enable(deep);
+    }
+    
+    GetPrivateProfileStringA("Settings", "SourcePath", "", tempPath, MAX_PATH, iniPath);
+    if (tempPath[0] != '\0') {
+        wd_set_src_path(tempPath);
+    }
+
+    /* Load persistent command history from previous sessions */
+    load_cmd_history();
+}
+
+static void save_settings(void)
+{
+    char iniPath[MAX_PATH];
+    char buf[64];
+    
+    GetModuleFileNameA(NULL, iniPath, MAX_PATH);
+    {
+        char *dot = strrchr(iniPath, '.');
+        if (dot) strcpy(dot, ".ini");
+        else strcat(iniPath, ".ini");
+    }
+    
+    {
+        int themeSel = 4; /* custom default */
+        if (g_col_bg == RGB(10, 14, 10) && g_col_phosphor == RGB(80, 210, 80)) themeSel = 0;
+        else if (g_col_bg == RGB(16, 12, 5) && g_col_phosphor == RGB(240, 140, 0)) themeSel = 1;
+        else if (g_col_bg == RGB(5, 10, 16) && g_col_phosphor == RGB(0, 170, 255)) themeSel = 2;
+        else if (g_col_bg == RGB(15, 15, 15) && g_col_phosphor == RGB(200, 200, 200)) themeSel = 3;
+        
+        sprintf(buf, "%d", themeSel);
+        WritePrivateProfileStringA("Settings", "Theme", buf, iniPath);
+    }
+    
+    sprintf(buf, "%d", g_drawScanlines);
+    WritePrivateProfileStringA("Settings", "DrawScanlines", buf, iniPath);
+    
+    sprintf(buf, "%d", wd_verbose);
+    WritePrivateProfileStringA("Settings", "Verbose", buf, iniPath);
+    
+    sprintf(buf, "%d", wd_doEventLog);
+    WritePrivateProfileStringA("Settings", "EventLog", buf, iniPath);
+    
+    sprintf(buf, "%d", wd_logFirstChance);
+    WritePrivateProfileStringA("Settings", "FirstChance", buf, iniPath);
+    
+    sprintf(buf, "%d", wd_breakOnAttach);
+    WritePrivateProfileStringA("Settings", "BreakOnAttach", buf, iniPath);
+    
+    sprintf(buf, "%d", wd_snap_is_enabled());
+    WritePrivateProfileStringA("Settings", "DeepSnapshot", buf, iniPath);
+    
+    WritePrivateProfileStringA("Settings", "SourcePath", wd_get_src_path(), iniPath);
+}
+
+/* ── Persistent command history ──────────────────────────────────────── */
+static void get_history_path(char *out, int maxLen)
+{
+    GetModuleFileNameA(NULL, out, maxLen);
+    {
+        char *dot = strrchr(out, '\\');
+        if (dot) {
+            strcpy(dot + 1, "windiag_history.txt");
+        } else {
+            strncpy(out, "windiag_history.txt", maxLen - 1);
+            out[maxLen - 1] = '\0';
+        }
+    }
+}
+
+static void save_cmd_history(void)
+{
+    char path[MAX_PATH];
+    FILE *fp;
+    int i, start, count;
+
+    get_history_path(path, MAX_PATH);
+    fp = fopen(path, "w");
+    if (!fp) return;
+
+    count = g_cmdHistoryCount < MAX_CMD_HISTORY ? g_cmdHistoryCount : MAX_CMD_HISTORY;
+    start = g_cmdHistoryCount > MAX_CMD_HISTORY ? g_cmdHistoryCount - MAX_CMD_HISTORY : 0;
+
+    for (i = start; i < start + count; i++) {
+        int idx = i % MAX_CMD_HISTORY;
+        if (g_cmdHistory[idx][0] != '\0') {
+            fprintf(fp, "%s\n", g_cmdHistory[idx]);
+        }
+    }
+    fclose(fp);
+}
+
+static void load_cmd_history(void)
+{
+    char path[MAX_PATH];
+    FILE *fp;
+    char line[256];
+
+    get_history_path(path, MAX_PATH);
+    fp = fopen(path, "r");
+    if (!fp) return;
+
+    g_cmdHistoryCount = 0;
+    g_cmdHistoryIndex = -1;
+
+    while (fgets(line, sizeof(line), fp)) {
+        /* Strip trailing newline */
+        int len = (int)strlen(line);
+        while (len > 0 && (line[len-1] == '\n' || line[len-1] == '\r')) {
+            line[--len] = '\0';
+        }
+        if (len == 0) continue;
+
+        {
+            int idx = g_cmdHistoryCount % MAX_CMD_HISTORY;
+            strncpy(g_cmdHistory[idx], line, 255);
+            g_cmdHistory[idx][255] = '\0';
+            g_cmdHistoryCount++;
+        }
+    }
+    fclose(fp);
+}
+
+#define IDC_RAD_CONTROLLER 2001
+#define IDC_RAD_AGENT      2002
+#define IDC_EDIT_IP        2003
+#define IDC_EDIT_PORT      2004
+#define IDC_BTN_CONNECT    2005
+#define IDC_BTN_DISCONN    2006
+
+static HWND g_hRemoteWnd = NULL;
+static HWND g_hRadController = NULL;
+static HWND g_hRadAgent = NULL;
+static HWND g_hEditIp = NULL;
+static HWND g_hEditPort = NULL;
+static HWND g_hBtnConnect = NULL;
+static HWND g_hBtnDisconn = NULL;
+
+static LRESULT CALLBACK RemoteWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg) {
+    case WM_CREATE: {
+        HWND lblMode, lblIp, lblPort;
+        
+        lblMode = CreateWindowA("STATIC", "Connection Mode:", WS_CHILD | WS_VISIBLE, 15, 15, 200, 18, hwnd, NULL, GetModuleHandleA(NULL), NULL);
+        SendMessageA(lblMode, WM_SETFONT, (WPARAM)g_hFontUI, 0);
+        
+        g_hRadController = CreateWindowA("BUTTON", "Controller Mode (Connect to VM Agent)", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | WS_GROUP, 15, 35, 280, 20, hwnd, (HMENU)IDC_RAD_CONTROLLER, GetModuleHandleA(NULL), NULL);
+        SendMessageA(g_hRadController, WM_SETFONT, (WPARAM)g_hFontUI, 0);
+        SendMessageA(g_hRadController, BM_SETCHECK, BST_CHECKED, 0);
+        
+        g_hRadAgent = CreateWindowA("BUTTON", "Agent Mode (Listen for Host Controller)", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 15, 58, 280, 20, hwnd, (HMENU)IDC_RAD_AGENT, GetModuleHandleA(NULL), NULL);
+        SendMessageA(g_hRadAgent, WM_SETFONT, (WPARAM)g_hFontUI, 0);
+        
+        lblIp = CreateWindowA("STATIC", "Agent IP Address:", WS_CHILD | WS_VISIBLE, 15, 88, 120, 18, hwnd, NULL, GetModuleHandleA(NULL), NULL);
+        SendMessageA(lblIp, WM_SETFONT, (WPARAM)g_hFontUI, 0);
+        
+        g_hEditIp = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "127.0.0.1", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 140, 85, 150, 22, hwnd, (HMENU)IDC_EDIT_IP, GetModuleHandleA(NULL), NULL);
+        SendMessageA(g_hEditIp, WM_SETFONT, (WPARAM)g_hFontUI, 0);
+        
+        lblPort = CreateWindowA("STATIC", "Port:", WS_CHILD | WS_VISIBLE, 15, 118, 120, 18, hwnd, NULL, GetModuleHandleA(NULL), NULL);
+        SendMessageA(lblPort, WM_SETFONT, (WPARAM)g_hFontUI, 0);
+        
+        g_hEditPort = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "5000", WS_CHILD | WS_VISIBLE | ES_NUMBER, 140, 115, 150, 22, hwnd, (HMENU)IDC_EDIT_PORT, GetModuleHandleA(NULL), NULL);
+        SendMessageA(g_hEditPort, WM_SETFONT, (WPARAM)g_hFontUI, 0);
+        
+        g_hBtnConnect = CreateWindowA("BUTTON", "Connect / Listen", WS_CHILD | WS_VISIBLE, 45, 155, 110, 28, hwnd, (HMENU)IDC_BTN_CONNECT, GetModuleHandleA(NULL), NULL);
+        SendMessageA(g_hBtnConnect, WM_SETFONT, (WPARAM)g_hFontUI, 0);
+        
+        g_hBtnDisconn = CreateWindowA("BUTTON", "Disconnect", WS_CHILD | WS_VISIBLE, 175, 155, 110, 28, hwnd, (HMENU)IDC_BTN_DISCONN, GetModuleHandleA(NULL), NULL);
+        SendMessageA(g_hBtnDisconn, WM_SETFONT, (WPARAM)g_hFontUI, 0);
+        EnableWindow(g_hBtnDisconn, g_netConnected);
+        
+        if (g_netConnected) {
+            EnableWindow(g_hBtnConnect, FALSE);
+            EnableWindow(g_hRadController, FALSE);
+            EnableWindow(g_hRadAgent, FALSE);
+            EnableWindow(g_hEditIp, FALSE);
+            EnableWindow(g_hEditPort, FALSE);
+        }
+        return 0;
+    }
+    case WM_COMMAND: {
+        int id = (int)LOWORD(wp);
+        if (id == IDC_RAD_CONTROLLER) {
+            EnableWindow(g_hEditIp, TRUE);
+        }
+        else if (id == IDC_RAD_AGENT) {
+            EnableWindow(g_hEditIp, FALSE);
+        }
+        else if (id == IDC_BTN_CONNECT) {
+            char ip[256];
+            char portStr[16];
+            int port;
+            int isController = (SendMessageA(g_hRadController, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            
+            GetWindowTextA(g_hEditIp, ip, sizeof(ip));
+            GetWindowTextA(g_hEditPort, portStr, sizeof(portStr));
+            port = atoi(portStr);
+            if (port <= 0) port = 5000;
+            
+            if (isController) {
+                if (wd_net_start_controller(ip, port)) {
+                    MessageBoxA(hwnd, "Connected to Agent successfully!", "WINDIAG", MB_OK);
+                } else {
+                    MessageBoxA(hwnd, "Connection failed. Make sure Agent is listening.", "WINDIAG", MB_ICONERROR);
+                }
+            } else {
+                if (wd_net_start_agent(port)) {
+                    MessageBoxA(hwnd, "Agent listening... Click OK and await controller connection.", "WINDIAG", MB_OK);
+                } else {
+                    MessageBoxA(hwnd, "Failed to start listening.", "WINDIAG", MB_ICONERROR);
+                }
+            }
+            
+            EnableWindow(g_hWnd, TRUE);
+            SetFocus(g_hWnd);
+            DestroyWindow(hwnd);
+            g_hRemoteWnd = NULL;
+        }
+        else if (id == IDC_BTN_DISCONN) {
+            wd_net_stop();
+            MessageBoxA(hwnd, "Disconnected.", "WINDIAG", MB_OK);
+            EnableWindow(g_hWnd, TRUE);
+            SetFocus(g_hWnd);
+            DestroyWindow(hwnd);
+            g_hRemoteWnd = NULL;
+        }
+        return 0;
+    }
+    case WM_CLOSE:
+        EnableWindow(g_hWnd, TRUE);
+        SetFocus(g_hWnd);
+        DestroyWindow(hwnd);
+        g_hRemoteWnd = NULL;
+        return 0;
+    }
+    return DefWindowProcA(hwnd, msg, wp, lp);
+}
+
+#define IDC_EDIT_LAUNCH_CMD 3001
+#define IDC_BTN_LAUNCH_OK   3002
+
+static HWND g_hLaunchWnd = NULL;
+static HWND g_hEditLaunchCmd = NULL;
+
+static LRESULT CALLBACK RemoteLaunchWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg) {
+    case WM_CREATE: {
+        HWND lblInfo, btnOk;
+        lblInfo = CreateWindowA("STATIC", "Enter remote program path and arguments:", WS_CHILD | WS_VISIBLE, 15, 15, 350, 18, hwnd, NULL, GetModuleHandleA(NULL), NULL);
+        SendMessageA(lblInfo, WM_SETFONT, (WPARAM)g_hFontUI, 0);
+        
+        g_hEditLaunchCmd = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 15, 40, 350, 22, hwnd, (HMENU)IDC_EDIT_LAUNCH_CMD, GetModuleHandleA(NULL), NULL);
+        SendMessageA(g_hEditLaunchCmd, WM_SETFONT, (WPARAM)g_hFontUI, 0);
+        SetFocus(g_hEditLaunchCmd);
+        
+        btnOk = CreateWindowA("BUTTON", "Launch Remotely", WS_CHILD | WS_VISIBLE, 130, 75, 120, 28, hwnd, (HMENU)IDC_BTN_LAUNCH_OK, GetModuleHandleA(NULL), NULL);
+        SendMessageA(btnOk, WM_SETFONT, (WPARAM)g_hFontUI, 0);
+        return 0;
+    }
+    case WM_COMMAND: {
+        int id = (int)LOWORD(wp);
+        if (id == IDC_BTN_LAUNCH_OK) {
+            char cmdline[4096];
+            GetWindowTextA(g_hEditLaunchCmd, cmdline, sizeof(cmdline));
+            if (cmdline[0] != '\0') {
+                wd_net_send_cmd(PKT_CMD_LAUNCH, cmdline, strlen(cmdline));
+                wd_push_event(EVT_INFO, "Requested remote launch of target.");
+            }
+            EnableWindow(g_hWnd, TRUE);
+            SetFocus(g_hWnd);
+            DestroyWindow(hwnd);
+            g_hLaunchWnd = NULL;
+        }
+        return 0;
+    }
+    case WM_CLOSE:
+        EnableWindow(g_hWnd, TRUE);
+        SetFocus(g_hWnd);
+        DestroyWindow(hwnd);
+        g_hLaunchWnd = NULL;
+        return 0;
+    }
+    return DefWindowProcA(hwnd, msg, wp, lp);
+}
+
+static void open_remote_launch_dialog(void)
+{
+    if (!g_hLaunchWnd) {
+        WNDCLASSA wc;
+        RECT mainRect;
+        int x, y, w = 390, h = 150;
+        
+        memset(&wc, 0, sizeof(wc));
+        wc.lpfnWndProc = RemoteLaunchWndProc;
+        wc.hInstance = GetModuleHandleA(NULL);
+        wc.hCursor = LoadCursorA(NULL, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)(COLOR_3DFACE + 1);
+        wc.lpszClassName = "WD_RemoteLaunch";
+        RegisterClassA(&wc);
+        
+        GetWindowRect(g_hWnd, &mainRect);
+        x = mainRect.left + (mainRect.right - mainRect.left - w) / 2;
+        y = mainRect.top + (mainRect.bottom - mainRect.top - h) / 2;
+        
+        g_hLaunchWnd = CreateWindowExA(WS_EX_DLGMODALFRAME, "WD_RemoteLaunch", "Remote Launch Program",
+            WS_POPUPWINDOW | WS_CAPTION | WS_VISIBLE,
+            x, y, w, h, g_hWnd, NULL, GetModuleHandleA(NULL), NULL);
+            
+        EnableWindow(g_hWnd, FALSE);
+    }
+}
+
+static void open_remote_dialog(void)
+{
+    if (!g_hRemoteWnd) {
+        WNDCLASSA wc;
+        RECT mainRect;
+        int x, y, w = 340, h = 230;
+        
+        memset(&wc, 0, sizeof(wc));
+        wc.lpfnWndProc = RemoteWndProc;
+        wc.hInstance = GetModuleHandleA(NULL);
+        wc.hCursor = LoadCursorA(NULL, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)(COLOR_3DFACE + 1);
+        wc.lpszClassName = "WD_Remote";
+        RegisterClassA(&wc);
+        
+        GetWindowRect(g_hWnd, &mainRect);
+        x = mainRect.left + (mainRect.right - mainRect.left - w) / 2;
+        y = mainRect.top + (mainRect.bottom - mainRect.top - h) / 2;
+        
+        g_hRemoteWnd = CreateWindowExA(WS_EX_DLGMODALFRAME, "WD_Remote", "Remote Sync Connection",
+            WS_POPUPWINDOW | WS_CAPTION | WS_VISIBLE,
+            x, y, w, h, g_hWnd, NULL, GetModuleHandleA(NULL), NULL);
+            
+        EnableWindow(g_hWnd, FALSE);
+    }
 }
 
 

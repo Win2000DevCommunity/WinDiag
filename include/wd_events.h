@@ -12,6 +12,7 @@ void wd_events_shutdown(void);
 
 /* Producer side (debug thread or scanner thread) */
 void wd_push_event(EVT_TYPE type, const char *msg);
+void wd_push_remote_event(EVT_TYPE type, const char *ts, const char *msg);
 void wd_push_sep(void);
 
 /* Consumer side (UI thread only) */

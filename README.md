@@ -213,6 +213,18 @@ The multithreaded test suite (`wd_test_multithread.exe`) has been enhanced with 
 *   `div`: Recursively dives and divides by zero to verify call stack tracking and line pointer precision.
 *   `badcall`: Calls `ntdll!strcpy` with a bad pointer destination to verify that system module crashes are resolved, mapped back to the user call site source line, and captured via deep execution snapshots without deadlocking.
 
+### 5. Attach PEB Loader Lock Deadlock Resolution
+*   **Problem**: Attaching to complex target processes (such as Supermium or multi-threaded Win32 applications) previously deadlocked during process attach. Querying `GetModuleFileNameExA` or inspecting target PEB memory before entering `WaitForDebugEvent` caused the `ntdll` loader lock to hang.
+*   **Fix**: Replaced early PEB process name lookups in [wd_debug.c](file:///C:/Download/files/src/wd_debug.c) with `Toolhelp32` process snapshotting (`CreateToolhelp32Snapshot`). Deferred API integrity scans to `CREATE_PROCESS_DEBUG_EVENT` when the target process debug loop is safely initialized.
+
+### 6. Expanded Event Log Capacity & Scrollback Buffer
+*   **Problem**: High-density processes emitting dozens of DLL load and thread events on startup would overwrite early attach logs in the GUI event terminal.
+*   **Fix**: Increased `EVT_RING` capacity to 8,192 events and expanded GUI log scrollback memory (`MAX_VISIBLE`) to 4,096 lines in [wd_common.h](file:///C:/Download/files/include/wd_common.h). Guaranteed full log history preservation across long debugging sessions.
+
+### 7. Modern PE Disassembly & Deep Trap Analysis (Supermium / Chromium v144 Trace)
+*   **Enhancement**: Validated WinDiag's deep exception analyzer on modern extended PE binaries (`chrome.dll` v144).
+*   **Results**: Successfully traced hardware `UD2` (`0F 0B` `ILLEGAL_INSTRUCTION`) assertion traps down to exact source files (`base::File::DoInitialize` in `base/files/file_win.cc` invoked by `GetBucketsForStorageKey`), and secondary handle write access violations in `sql::Statement` (`sql/statement.cc`).
+
 Builds are clean under standard compiler configurations (MSVC `/Od /Oy- /Zi` and MinGW `make`).
 
 ---

@@ -227,17 +227,24 @@ void wd_dbghelp_load(HANDLE hProcess)
     /* fInvadeProcess=TRUE: scan the process module list now, since
      * we initialize DbgHelp on-demand at crash/pause time when the process
      * is fully loaded and stable. */
-    if (g_SymInit(g_symProc,
-                  g_srcPath[0] != '\0' ? g_srcPath : NULL,
-                  TRUE)) {
+    if (g_SymInit(g_symProc, g_srcPath[0] != '\0' ? g_srcPath : NULL, TRUE)) {
+        g_symAvail = 1;
+        wd_push_event(EVT_OK, "DbgHelp: symbol engine active (PDB + source line support)");
+    } else if (g_SymInit(g_symProc, g_srcPath[0] != '\0' ? g_srcPath : NULL, FALSE)) {
         g_symAvail = 1;
         wd_push_event(EVT_OK, "DbgHelp: symbol engine active (PDB + source line support)");
     } else {
-        char dbgmsg[128];
-        _snprintf(dbgmsg, sizeof(dbgmsg),
-            "SymInitialize failed (error %lu) — using module+offset only",
-            GetLastError());
-        wd_push_event(EVT_WARN, dbgmsg);
+        g_symProc = (HANDLE)(DWORD_PTR)GetCurrentProcessId();
+        if (g_SymInit(g_symProc, g_srcPath[0] != '\0' ? g_srcPath : NULL, FALSE)) {
+            g_symAvail = 1;
+            wd_push_event(EVT_OK, "DbgHelp: symbol engine active (PDB + source line support)");
+        } else {
+            char dbgmsg[128];
+            _snprintf(dbgmsg, sizeof(dbgmsg),
+                "SymInitialize failed (error %lu) — using module+offset only",
+                GetLastError());
+            wd_push_event(EVT_WARN, dbgmsg);
+        }
     }
 }
 

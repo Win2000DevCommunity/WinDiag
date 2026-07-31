@@ -14,6 +14,7 @@ extern HANDLE wd_hTargetProc;
 extern int    wd_verbose;       /* log DLL load/unload, thread events    */
 extern int    wd_doEventLog;    /* read Application/System log at end    */
 extern int    wd_logFirstChance; /* 1 = log first-chance exceptions       */
+extern int    wd_breakOnAttach;  /* 1 = pause at initial breakpoint on attach */
 extern int    wd_launched;      /* 1 = we created the process ourselves  */
 extern DWORD  wd_exCount;
 extern DWORD  wd_dllCount;

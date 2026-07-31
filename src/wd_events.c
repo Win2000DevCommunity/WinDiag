@@ -2,6 +2,7 @@
  * wd_events.c — thread-safe event ring buffer
  */
 #include "../include/wd_events.h"
+#include "../include/wd_network.h"
 
 static EVT              g_ring[EVT_RING];
 static volatile int     g_ringHead = 0;   /* written by producer */
@@ -50,6 +51,35 @@ void wd_push_event(EVT_TYPE type, const char *msg)
     time(&t);
     tm_info = localtime(&t);
     strftime(e->ts, sizeof(e->ts), "%H:%M:%S", tm_info);
+    strncpy(e->msg, msg, EVT_MAX_MSG - 1);
+    e->msg[EVT_MAX_MSG - 1] = '\0';
+    g_ringHead = next;
+    LeaveCriticalSection(&g_ringCS);
+
+    if (g_netRole == NET_ROLE_AGENT && g_netConnected) {
+        wd_net_send_event(type, e->ts, msg);
+    }
+
+    if (g_notifyWnd)
+        PostMessage(g_notifyWnd, WM_USER + 1, 0, 0);
+}
+
+void wd_push_remote_event(EVT_TYPE type, const char *ts, const char *msg)
+{
+    EVT       *e;
+    int        next;
+
+    if (!g_csReady) return;
+
+    EnterCriticalSection(&g_ringCS);
+    next = (g_ringHead + 1) % EVT_RING;
+    if (next == g_ringTail)
+        g_ringTail = (g_ringTail + 1) % EVT_RING; /* ring full: drop oldest */
+
+    e = &g_ring[g_ringHead];
+    e->type = type;
+    strncpy(e->ts, ts, sizeof(e->ts) - 1);
+    e->ts[sizeof(e->ts) - 1] = '\0';
     strncpy(e->msg, msg, EVT_MAX_MSG - 1);
     e->msg[EVT_MAX_MSG - 1] = '\0';
     g_ringHead = next;

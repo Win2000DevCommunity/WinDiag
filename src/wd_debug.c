@@ -8,6 +8,7 @@
 #include "../include/wd_history.h"
 #include "../include/wd_deepsnap.h"
 #include "../include/wd_analyze.h"
+#include "../include/wd_network.h"
 
 int    wd_appState     = APP_IDLE;
 DWORD  wd_targetPid    = 0;
@@ -15,6 +16,7 @@ HANDLE wd_hTargetProc  = NULL;
 int    wd_verbose      = 0;
 int    wd_doEventLog   = 1;
 int    wd_logFirstChance = 0;
+int    wd_breakOnAttach = 1;
 int    wd_launched     = 0;
 DWORD  wd_exCount      = 0;
 DWORD  wd_dllCount     = 0;
@@ -41,6 +43,27 @@ static char   g_launchCmdline[4096] = "";
 static WD_CRASH_RECORD g_crashRecords[MAX_CRASH_RECORDS];
 static int             g_crashRecordCount = 0;
 static char            g_historyFile[MAX_PATH] = "windiag_history.dat";
+
+static void get_exe_name_by_pid(DWORD pid, char *outName, DWORD size)
+{
+    HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (hSnap != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32 pe;
+        pe.dwSize = sizeof(pe);
+        if (Process32First(hSnap, &pe)) {
+            do {
+                if (pe.th32ProcessID == pid) {
+                    strncpy(outName, pe.szExeFile, size - 1);
+                    outName[size - 1] = '\0';
+                    CloseHandle(hSnap);
+                    return;
+                }
+            } while (Process32Next(hSnap, &pe));
+        }
+        CloseHandle(hSnap);
+    }
+    outName[0] = '\0';
+}
 static char            g_targetExeName[MAX_PATH] = "";
 
 /* ── API health results ───────────────────────────────────────────────── */
@@ -325,8 +348,12 @@ static void handle_exception(EXCEPTION_DEBUG_INFO *ei, int *firstBreak)
 
     if (code == EXCEPTION_BREAKPOINT && *firstBreak) {
         *firstBreak = 0;
-        wd_push_event(EVT_INFO, "Initial breakpoint - target paused at entry.");
-        return; /* pause logic is in dispatch_debug_event */
+        if (wd_breakOnAttach) {
+            wd_push_event(EVT_OK, "ATTACHED & PAUSED: Initial breakpoint hit. Process is frozen. Inspect state or set breakpoints, then click 'Go'.");
+        } else {
+            wd_push_event(EVT_INFO, "Initial breakpoint hit - continuing past entry (wd_breakOnAttach is OFF).");
+        }
+        return;
     }
 
     if (code == EXCEPTION_SINGLE_STEP) {
@@ -356,6 +383,17 @@ static void handle_exception(EXCEPTION_DEBUG_INFO *ei, int *firstBreak)
                   code, sym, ei->dwFirstChance ? "first-chance" : "FATAL");
     }
     wd_push_event(etype, buf);
+
+    /* Show source file:line if symbols have line info */
+    {
+        char srcFile[MAX_PATH];
+        DWORD srcLine = 0;
+        if (wd_sym_resolve_line((DWORD)(DWORD_PTR)ei->ExceptionRecord.ExceptionAddress,
+                                srcFile, sizeof(srcFile), &srcLine)) {
+            _snprintf(buf, sizeof(buf), "  Source: %s  Line: %lu", srcFile, srcLine);
+            wd_push_event(etype, buf);
+        }
+    }
 
     if (desc && !ei->dwFirstChance) {
         _snprintf(buf, sizeof(buf), "  Root cause: %s", desc->cause);
@@ -406,7 +444,15 @@ static void walk_call_stack(HANDLE hThread, CONTEXT *ctx)
 
     /* Frame 0: current EIP */
     wd_sym_resolve((DWORD)ctx->Eip, sym, sizeof(sym));
-    _snprintf(buf, sizeof(buf), "  #0  0x%08lX  %s", (DWORD)ctx->Eip, sym);
+    {
+        char srcFile[MAX_PATH]; DWORD srcLine = 0;
+        if (wd_sym_resolve_line((DWORD)ctx->Eip, srcFile, sizeof(srcFile), &srcLine)) {
+            _snprintf(buf, sizeof(buf), "  #0  0x%08lX  %s  [%s:%lu]",
+                      (DWORD)ctx->Eip, sym, srcFile, srcLine);
+        } else {
+            _snprintf(buf, sizeof(buf), "  #0  0x%08lX  %s", (DWORD)ctx->Eip, sym);
+        }
+    }
     wd_push_event(EVT_INFO, buf);
 
     ebp = ctx->Ebp;
@@ -419,7 +465,15 @@ static void walk_call_stack(HANDLE hThread, CONTEXT *ctx)
         if (retAddr == 0) break;
 
         wd_sym_resolve(retAddr, sym, sizeof(sym));
-        _snprintf(buf, sizeof(buf), "  #%d  0x%08lX  %s", depth, retAddr, sym);
+        {
+            char srcFile[MAX_PATH]; DWORD srcLine = 0;
+            if (wd_sym_resolve_line(retAddr, srcFile, sizeof(srcFile), &srcLine)) {
+                _snprintf(buf, sizeof(buf), "  #%d  0x%08lX  %s  [%s:%lu]",
+                          depth, retAddr, sym, srcFile, srcLine);
+            } else {
+                _snprintf(buf, sizeof(buf), "  #%d  0x%08lX  %s", depth, retAddr, sym);
+            }
+        }
         wd_push_event(EVT_INFO, buf);
 
         if (!ReadProcessMemory(wd_hTargetProc, (LPCVOID)(DWORD_PTR)ebp,
@@ -553,6 +607,12 @@ static void pause_and_wait(DEBUG_EVENT *de, DWORD code, DWORD *cont)
     if (g_hWndNotify)
         PostMessageA(g_hWndNotify, WM_USER + 1, 0, 0);
 
+    /* If Agent is connected, send debug state now! */
+    if (g_netRole == NET_ROLE_AGENT && g_netConnected) {
+        wd_net_send_debug_state();
+    }
+
+    g_debugAction = ACTION_NONE;
     ResetEvent(g_hDebugContinueEvent);
     {
         DWORD waitRes;
@@ -590,10 +650,14 @@ static void pause_and_wait(DEBUG_EVENT *de, DWORD code, DWORD *cont)
         SetThreadContext(hThread, &g_dbgCtx);
     }
 
+    g_debugAction = ACTION_NONE;
     g_dbgHasContext = FALSE;
     CloseHandle(hThread);
     g_dbgThreadHandle = NULL;
 }
+
+/* Forward declaration */
+static void wd_hide_debugger(HANDLE hProc);
 
 /* ── Shared per-event dispatch, used by both blocking and threaded loops ── */
 static void dispatch_debug_event(DEBUG_EVENT *de, DWORD *cont, int *firstBreak, int *running)
@@ -619,14 +683,14 @@ static void dispatch_debug_event(DEBUG_EVENT *de, DWORD *cont, int *firstBreak, 
         wd_push_event(EVT_OK, buf);
         apply_all_breakpoints();
 
-        /* For launched processes, resolve exe name now if not set */
-        if (wd_launched && g_targetExeName[0] != '\0' && mname[0] != '\0') {
+        /* Resolve exe name if not set */
+        if (g_targetExeName[0] == '\0' && mname[0] != '\0') {
             strncpy(g_targetExeName, mname, MAX_PATH - 1);
             g_targetExeName[MAX_PATH - 1] = '\0';
         }
 
         /* Run API health check now that the process image is loaded */
-        if (wd_launched && g_apichkCount == 0) {
+        if (g_apichkCount == 0) {
             int hookedN = wd_apichk_scan(wd_hTargetProc, g_apichkResults,
                                          &g_apichkCount, MAX_APICHK_RESULTS);
             wd_apichk_log_results(g_apichkResults, g_apichkCount);
@@ -687,14 +751,49 @@ static void dispatch_debug_event(DEBUG_EVENT *de, DWORD *cont, int *firstBreak, 
         DWORD code = ei->ExceptionRecord.ExceptionCode;
         int shouldPause = 0;
 
+        int wasInitial = (code == EXCEPTION_BREAKPOINT && *firstBreak);
+
+        /* Diagnostic: trace initial breakpoint decision */
+        if (code == EXCEPTION_BREAKPOINT) {
+            char dbgmsg[256];
+            _snprintf(dbgmsg, sizeof(dbgmsg),
+                "[DBG] BREAKPOINT: firstBreak=%d wasInitial=%d breakOnAttach=%d",
+                *firstBreak, wasInitial, wd_breakOnAttach);
+            wd_push_event(EVT_INFO, dbgmsg);
+        }
+
         /* Always record in the snapshot ring before handling */
         record_exception_snapshot(ei);
 
         handle_exception(ei, firstBreak);
 
+        /* ── Detect UD2 (CHECK/DCHECK) assertion traps in chrome.dll ─────── */
+        if (code == EXCEPTION_ILLEGAL_INSTRUCTION) {
+            DWORD faultAddr = (DWORD)(DWORD_PTR)ei->ExceptionRecord.ExceptionAddress;
+            DWORD modOffset = 0;
+            const char *modName = wd_mod_resolve(faultAddr, &modOffset);
+            BYTE opcodes[2] = {0};
+            SIZE_T nRead = 0;
+
+            ReadProcessMemory(wd_hTargetProc, (LPCVOID)(DWORD_PTR)faultAddr,
+                              opcodes, 2, &nRead);
+
+            if (nRead == 2 && opcodes[0] == 0x0F && opcodes[1] == 0x0B) {
+                _snprintf(buf, sizeof(buf),
+                    "[ASSERTION FAIL] UD2 (0F 0B) trap hit at 0x%08lX (%s+0x%lX)",
+                    faultAddr, modName ? modName : "unknown", modOffset);
+                wd_push_event(EVT_FATAL, buf);
+                shouldPause = 1;
+            }
+        }
+
         /* Decide if we should pause */
         if (code == EXCEPTION_BREAKPOINT || code == EXCEPTION_SINGLE_STEP) {
-            shouldPause = 1;
+            if (wasInitial && !wd_breakOnAttach) {
+                shouldPause = 0;
+            } else {
+                shouldPause = 1;
+            }
         }
         else if (code == EXCEPTION_ACCESS_VIOLATION ||
                  code == EXCEPTION_ILLEGAL_INSTRUCTION ||
@@ -705,6 +804,15 @@ static void dispatch_debug_event(DEBUG_EVENT *de, DWORD *cont, int *firstBreak, 
             if (!ei->dwFirstChance || wd_logFirstChance) {
                 shouldPause = 1;
             }
+        }
+
+        /* Diagnostic: trace shouldPause decision */
+        if (code == EXCEPTION_BREAKPOINT) {
+            char dbgmsg[256];
+            _snprintf(dbgmsg, sizeof(dbgmsg),
+                "[DBG] shouldPause=%d g_hDebugContinueEvent=%p",
+                shouldPause, (void*)g_hDebugContinueEvent);
+            wd_push_event(EVT_INFO, dbgmsg);
         }
 
         if (shouldPause && g_hDebugContinueEvent) {
@@ -719,6 +827,7 @@ static void dispatch_debug_event(DEBUG_EVENT *de, DWORD *cont, int *firstBreak, 
         DWORD           xcode = de->u.ExitProcess.dwExitCode;
         const EX_INFO  *desc  = wd_find_exception(xcode);
 
+        /* Log the exit reason */
         if (xcode == 0) {
             wd_push_event(EVT_OK, "Process exited normally (code 0)");
         } else if (desc) {
@@ -733,6 +842,107 @@ static void dispatch_debug_event(DEBUG_EVENT *de, DWORD *cont, int *firstBreak, 
                       "exception or abort())", xcode);
             wd_push_event(EVT_WARN, buf);
         }
+
+        /* ── Post-mortem mode for abnormal exits ──────────────────────
+         * IMPORTANT: We have NOT called ContinueDebugEvent yet, so the
+         * process address space is still mapped and ReadProcessMemory
+         * still works.  We freeze here to let the user run !analyze -v
+         * and !analyze --deep before everything is torn down.
+         * ──────────────────────────────────────────────────────────── */
+        if (xcode != 0 && g_hDebugContinueEvent) {
+            HANDLE hExitThread;
+            EXCEPTION_RECORD *erPtr = g_lastExceptionValid
+                                       ? &g_lastExceptionRecord : NULL;
+
+            /* Try to capture context from the thread that triggered exit */
+            hExitThread = OpenThread(THREAD_ALL_ACCESS, FALSE, de->dwThreadId);
+            if (!hExitThread) {
+                hExitThread = OpenThread(
+                    THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+                    FALSE, de->dwThreadId);
+            }
+            if (hExitThread) {
+                g_dbgCtx.ContextFlags = CONTEXT_FULL;
+                if (GetThreadContext(hExitThread, &g_dbgCtx)) {
+                    g_dbgHasContext = TRUE;
+
+                    _snprintf(buf, sizeof(buf),
+                        ">> Thread 0x%lX context captured  EIP=0x%08lX",
+                        de->dwThreadId, (DWORD)g_dbgCtx.Eip);
+                    wd_push_event(EVT_INFO, buf);
+                }
+                CloseHandle(hExitThread);
+            }
+
+            /* Auto-run verbose crash analysis */
+            wd_push_sep();
+            wd_push_event(EVT_INFO, "--- Auto Post-Mortem Analysis ---");
+            wd_analyze_crash(wd_hTargetProc,
+                            g_dbgHasContext ? &g_dbgCtx : NULL,
+                            erPtr, 1, 0);
+
+            /* Dump deep snapshot timeline if enabled */
+            if (wd_snap_is_enabled()) {
+                wd_push_sep();
+                wd_push_event(EVT_INFO, "--- Pre-Exit Execution Timeline ---");
+                wd_snap_dump_before_crash(30);
+            }
+
+            /* Record crash in history for future sessions */
+            if (g_dbgHasContext) {
+                DWORD stackAddrs[16];
+                int   stackDepth = 0;
+                DWORD ebpW = (DWORD)g_dbgCtx.Ebp;
+                DWORD retAddrW;
+                SIZE_T nrW;
+                DWORD modOffset = 0;
+                const char *modName;
+
+                while (stackDepth < 16) {
+                    if (ebpW == 0 || ebpW == 0xFFFFFFFF || (ebpW & 3)) break;
+                    if (!ReadProcessMemory(wd_hTargetProc,
+                            (LPCVOID)(DWORD_PTR)(ebpW + 4),
+                            &retAddrW, 4, &nrW) || nrW != 4) break;
+                    if (retAddrW == 0) break;
+                    stackAddrs[stackDepth++] = retAddrW;
+                    if (!ReadProcessMemory(wd_hTargetProc,
+                            (LPCVOID)(DWORD_PTR)ebpW,
+                            &ebpW, 4, &nrW) || nrW != 4) break;
+                }
+
+                modName = wd_mod_resolve((DWORD)g_dbgCtx.Eip, &modOffset);
+                wd_history_add(g_crashRecords, &g_crashRecordCount,
+                               MAX_CRASH_RECORDS,
+                               (DWORD)g_dbgCtx.Eip, xcode,
+                               modName ? modName : "(unknown)", modOffset,
+                               g_targetExeName, stackAddrs, stackDepth);
+                wd_history_save(g_historyFile, g_crashRecords,
+                                g_crashRecordCount);
+            }
+
+            /* ── Freeze session for user investigation ─────────────── */
+            wd_push_sep();
+            wd_push_event(EVT_OK,
+                "POST-MORTEM: Session frozen. Process memory is still readable.");
+            wd_push_event(EVT_INFO,
+                "Run '!analyze -v' or '!analyze --deep' for detailed analysis.");
+            wd_push_event(EVT_INFO,
+                "Click 'Go' or type 'g' to end the debug session.");
+
+            wd_isPaused = 1;
+            *cont = DBG_CONTINUE;
+            if (g_hWndNotify)
+                PostMessageA(g_hWndNotify, WM_USER + 1, 0, 0);
+            if (g_netRole == NET_ROLE_AGENT && g_netConnected)
+                wd_net_send_debug_state();
+
+            g_debugAction = ACTION_NONE;
+            ResetEvent(g_hDebugContinueEvent);
+            WaitForSingleObject(g_hDebugContinueEvent, INFINITE);
+            wd_isPaused = 0;
+            g_dbgHasContext = FALSE;
+        }
+
         *running = 0;
         break;
     }
@@ -814,6 +1024,43 @@ void wd_read_event_logs(void)
     }
 }
 
+static void wd_hide_debugger(HANDLE hProc)
+{
+    typedef LONG (WINAPI *PFN_NtQueryInformationProcess)(HANDLE, DWORD, PVOID, ULONG, PULONG);
+    PFN_NtQueryInformationProcess pfnNtQuery;
+    HMODULE hNtDll = GetModuleHandleA("ntdll.dll");
+
+    if (!hProc || !hNtDll) return;
+    pfnNtQuery = (PFN_NtQueryInformationProcess)GetProcAddress(hNtDll, "NtQueryInformationProcess");
+
+    if (pfnNtQuery) {
+        struct {
+            PVOID ExitStatus;
+            PVOID PebBaseAddress;
+            PVOID AffinityMask;
+            PVOID BasePriority;
+            ULONG_PTR UniqueProcessId;
+            ULONG_PTR InheritedFromUniqueProcessId;
+        } pbi;
+        ULONG returnLength = 0;
+
+        memset(&pbi, 0, sizeof(pbi));
+        if (pfnNtQuery(hProc, 0 /* ProcessBasicInformation */, &pbi, sizeof(pbi), &returnLength) == 0 && pbi.PebBaseAddress) {
+            BYTE beingDebugged = 0;
+            DWORD ntGlobalFlag = 0;
+            SIZE_T bytesWritten = 0;
+
+            /* Clear PEB->BeingDebugged (offset +0x02) */
+            WriteProcessMemory(hProc, (LPVOID)((BYTE*)pbi.PebBaseAddress + 2), &beingDebugged, 1, &bytesWritten);
+
+            /* Clear PEB->NtGlobalFlag (offset +0x68) */
+            WriteProcessMemory(hProc, (LPVOID)((BYTE*)pbi.PebBaseAddress + 0x68), &ntGlobalFlag, 4, &bytesWritten);
+
+            wd_push_event(EVT_INFO, "[ANTI-DEBUG] Cleared PEB BeingDebugged & NtGlobalFlag (Anti-Debug Bypass Active)");
+        }
+    }
+}
+
 static DWORD WINAPI debug_thread_proc(LPVOID param)
 {
     DEBUG_EVENT de;
@@ -832,6 +1079,12 @@ static DWORD WINAPI debug_thread_proc(LPVOID param)
         wd_push_event(EVT_INFO, "Attaching to process...");
         wd_targetPid   = pid;
         wd_hTargetProc = OpenProcess(PROCESS_ALL_ACCESS, FALSE, pid);
+        if (!wd_hTargetProc) {
+            wd_hTargetProc = OpenProcess(STANDARD_RIGHTS_REQUIRED | SYNCHRONIZE | 0xFFF, FALSE, pid);
+        }
+        if (!wd_hTargetProc) {
+            wd_hTargetProc = OpenProcess(PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION | PROCESS_QUERY_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
+        }
         if (!wd_hTargetProc) {
             char errmsg[256];
             _snprintf(errmsg, sizeof(errmsg), "Cannot open process: error %lu - try running as Administrator", GetLastError());
@@ -853,26 +1106,22 @@ static DWORD WINAPI debug_thread_proc(LPVOID param)
                                            "DebugSetProcessKillOnExit");
         if (fkoe) fkoe(FALSE);
 
+        /* Hide debugger in target process PEB to prevent chrome_elf / anti-debug aborts */
+        wd_hide_debugger(wd_hTargetProc);
+
         wd_mod_reset();
         wd_mod_snapshot(pid);
 
-        /* Resolve exe name for history matching */
-        GetModuleFileNameExA(wd_hTargetProc, NULL, g_targetExeName, MAX_PATH);
+        /* Resolve exe name safely via Toolhelp32 (avoids PEB loader deadlock) */
+        get_exe_name_by_pid(pid, g_targetExeName, MAX_PATH);
 
         /* Load crash history and show suggestions */
         g_crashRecordCount = wd_history_load(g_historyFile, g_crashRecords, MAX_CRASH_RECORDS);
-        if (g_crashRecordCount > 0) {
+        if (g_crashRecordCount > 0 && g_targetExeName[0] != '\0') {
             wd_history_log_suggestions(g_crashRecords, g_crashRecordCount, g_targetExeName);
         }
 
-        /* Run API health check */
         g_apichkCount = 0;
-        {
-            int hookedN = wd_apichk_scan(wd_hTargetProc, g_apichkResults,
-                                         &g_apichkCount, MAX_APICHK_RESULTS);
-            wd_apichk_log_results(g_apichkResults, g_apichkCount);
-            (void)hookedN;
-        }
         wd_launched = 0;
     }
     else if (g_launchCmdline[0] != '\0') {
@@ -936,7 +1185,7 @@ static DWORD WINAPI debug_thread_proc(LPVOID param)
     wd_push_sep();
     wd_push_event(EVT_OK, "Session complete.");
 
-    wd_appState = APP_STOPPED;
+    wd_appState = APP_IDLE;
     return 0;
 }
 
@@ -952,12 +1201,14 @@ void wd_debug_loop_blocking(void)
         dispatch_debug_event(&de, &cont, &firstBreak, &running);
         ContinueDebugEvent(de.dwProcessId, de.dwThreadId, cont);
     }
-    wd_appState = APP_STOPPED;
+    wd_appState = APP_IDLE;
 }
 
 /* ── Attach ────────────────────────────────────────────────────────────── */
 int wd_start_monitoring_pid(DWORD pid)
 {
+    wd_stop_monitoring();
+
     if (!g_hDebugContinueEvent) {
         g_hDebugContinueEvent = CreateEventA(NULL, FALSE, FALSE, NULL);
     }
@@ -974,6 +1225,8 @@ int wd_start_monitoring_pid(DWORD pid)
 /* ── Launch ────────────────────────────────────────────────────────────── */
 int wd_start_monitoring_launch(const char *cmdline)
 {
+    wd_stop_monitoring();
+
     if (!g_hDebugContinueEvent) {
         g_hDebugContinueEvent = CreateEventA(NULL, FALSE, FALSE, NULL);
     }
@@ -988,18 +1241,18 @@ int wd_start_monitoring_launch(const char *cmdline)
     return g_hDebugThread != NULL;
 }
 
-/* ── Stop ──────────────────────────────────────────────────────────────── */
+/* ── Stop / Detach ─────────────────────────────────────────────────────── */
 void wd_stop_monitoring(void)
 {
-    if (wd_appState != APP_RUNNING) return;
-
-    if (!wd_launched) {
-        typedef BOOL (WINAPI *PFN_DAP)(DWORD);
-        PFN_DAP fn = (PFN_DAP)GetProcAddress(GetModuleHandleA("kernel32.dll"),
-                                              "DebugActiveProcessStop");
-        if (fn) fn(wd_targetPid);
-    } else {
-        if (wd_hTargetProc) TerminateProcess(wd_hTargetProc, 0);
+    if (wd_appState == APP_RUNNING) {
+        if (!wd_launched) {
+            typedef BOOL (WINAPI *PFN_DAP)(DWORD);
+            PFN_DAP fn = (PFN_DAP)GetProcAddress(GetModuleHandleA("kernel32.dll"),
+                                                  "DebugActiveProcessStop");
+            if (fn && wd_targetPid != 0) fn(wd_targetPid);
+        } else {
+            if (wd_hTargetProc) TerminateProcess(wd_hTargetProc, 0);
+        }
     }
 
     if (g_hDebugThread) {
@@ -1007,7 +1260,7 @@ void wd_stop_monitoring(void)
         if (g_hDebugContinueEvent) {
             SetEvent(g_hDebugContinueEvent);
         }
-        WaitForSingleObject(g_hDebugThread, 3000);
+        WaitForSingleObject(g_hDebugThread, 1000);
         CloseHandle(g_hDebugThread);
         g_hDebugThread = NULL;
     }
@@ -1024,7 +1277,9 @@ void wd_stop_monitoring(void)
         g_hDebugContinueEvent = NULL;
     }
 
-    wd_appState = APP_STOPPED;
+    wd_targetPid = 0;
+    g_attachPid = 0;
+    wd_appState = APP_IDLE;
     wd_mod_reset();
 }
 

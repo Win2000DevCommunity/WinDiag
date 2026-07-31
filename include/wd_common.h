@@ -8,6 +8,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define _WIN32_WINNT 0x0500
 
+#include <winsock2.h>
 #include <windows.h>
 #include <tlhelp32.h>
 #include <psapi.h>
@@ -48,8 +49,8 @@
 #define MAX_MODS     256
 #define MAX_PROCS    512
 #define EVT_MAX_MSG  256
-#define EVT_RING     2048
-#define MAX_VISIBLE  512
+#define EVT_RING     8192
+#define MAX_VISIBLE  4096
 
 /* ── Event types ────────────────────────────────────────────────────────── */
 typedef enum {

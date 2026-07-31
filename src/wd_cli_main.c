@@ -10,7 +10,23 @@
 #include "../include/wd_compat.h"
 #include "../include/wd_deepsnap.h"
 #include "../include/wd_analyze.h"
-#include "../src/wd_disasm.h"
+#include "../include/wd_network.h"
+#include "wd_disasm.h"
+
+/* Stub UI handles for wd_network.c link resolution */
+HWND g_hWnd = NULL;
+HWND g_hProcList = NULL;
+HWND g_hDebugPanel = NULL;
+HWND g_hLogArea = NULL;
+
+PROC_ENTRY g_allProcs[MAX_PROCS];
+int        g_allProcCount = 0;
+NET_DEBUG_STATE g_netDebugState;
+BOOL            g_netHasContext = FALSE;
+
+void apply_proc_filter(void);
+void execute_gui_command(const char *cmd);
+
 
 #define LOG_FILE "windiag_report.txt"
 
@@ -137,8 +153,11 @@ static void usage(const char *prog)
         "    %s -evtlog           Read Application & System event logs only\n"
         "    %s -check <file.exe> Static Windows 2000+ compatibility scan\n"
         "                         (does NOT launch the file)\n"
+        "    %s -controller <IP>  Connect to remote VM agent (default port 5000)\n"
+        "    %s -agent            Listen for remote host controller (default port 5000)\n"
         "\n"
         "  Options:\n"
+        "    -port <num>          Port to use for remote connection (default 5000)\n"
         "    -v                   Verbose (show DLL loads, thread events)\n"
         "    -firstchance         Log first-chance exceptions (can produce a lot of log)\n"
         "    -nolog               Don't read event logs after debug session\n"
@@ -158,10 +177,8 @@ static void usage(const char *prog)
         "    %s -e \"myapp.exe arg1 arg2\"\n"
         "    %s -p 1234\n"
         "    %s -n explorer.exe -v\n"
-        "    %s -n myapp.exe -deepsnap\n"
-        "    %s -evtlog\n"
-        "    %s -check myapp.exe\n"
-        "    %s -check mydll.dll -sev 2\n"
+        "    %s -controller 192.168.1.10\n"
+        "    %s -agent -port 6000\n"
         "\n"
         "  Notes:\n"
         "    - Run as Administrator for best results\n"
@@ -172,8 +189,8 @@ static void usage(const char *prog)
         "    - -deepsnap records a rolling ring of runtime events; it uses\n"
         "      ~350 KB of RAM and must be enabled BEFORE attaching\n"
         "\n",
-        prog, prog, prog, prog, prog, prog, LOG_FILE,
-        prog, prog, prog, prog, prog, prog, prog, prog, prog
+        prog, prog, prog, prog, prog, prog, prog, prog, LOG_FILE,
+        prog, prog, prog, prog, prog, prog
     );
 }
 
@@ -318,6 +335,182 @@ static void unassemble_range(DWORD addr, int count, int is_gui)
 
 
 
+void wd_net_send_visible_history(void)
+{
+    /* No GUI visible log buffer in CLI build */
+}
+
+void apply_proc_filter(void)
+{
+    int i;
+    printf("\n--- Remote Process List ---\n");
+    printf("  PID     EXE\n");
+    printf("  ------  ---------------------------------------\n");
+    for (i = 0; i < g_allProcCount; i++) {
+        printf("  %-6lu  %s\n", g_allProcs[i].pid, g_allProcs[i].name);
+    }
+    printf("\n");
+}
+
+void execute_gui_command(const char *line)
+{
+    if (strcmp(line, "g") == 0) {
+        if (wd_appState == APP_RUNNING && wd_isPaused) {
+            g_debugAction = ACTION_GO;
+            SetEvent(g_hDebugContinueEvent);
+            cli_log("Command: Go");
+            /* Wait for debug thread to mark as running */
+            while (wd_isPaused && wd_appState == APP_RUNNING) {
+                Sleep(10);
+            }
+        } else {
+            cli_log("Target is not paused.");
+        }
+    } else if (strcmp(line, "s") == 0) {
+        if (wd_appState == APP_RUNNING && wd_isPaused) {
+            g_debugAction = ACTION_STEP;
+            SetEvent(g_hDebugContinueEvent);
+            cli_log("Command: Step");
+            while (wd_isPaused && wd_appState == APP_RUNNING) {
+                Sleep(10);
+            }
+        } else {
+            cli_log("Target is not paused.");
+        }
+    } else if (strcmp(line, "r") == 0) {
+        if (g_dbgHasContext) {
+            printf("EAX=%08lX EBX=%08lX ECX=%08lX EDX=%08lX\n",
+                   g_dbgCtx.Eax, g_dbgCtx.Ebx, g_dbgCtx.Ecx, g_dbgCtx.Edx);
+            printf("ESI=%08lX EDI=%08lX ESP=%08lX EBP=%08lX\n",
+                   g_dbgCtx.Esi, g_dbgCtx.Edi, g_dbgCtx.Esp, g_dbgCtx.Ebp);
+            printf("EIP=%08lX EFL=%08lX\n",
+                   g_dbgCtx.Eip, g_dbgCtx.EFlags);
+        } else {
+            printf("No register context available.\n");
+        }
+    } else if (strncmp(line, "m ", 2) == 0) {
+        DWORD addr = 0;
+        DWORD length = 64;
+        const char *p = line + 2;
+        while (*p && isspace((unsigned char)*p)) p++;
+        addr = strtoul(p, (char **)&p, 16);
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (*p) {
+            length = strtoul(p, NULL, 10);
+        }
+        if (addr != 0) {
+            dump_memory(addr, length);
+        } else {
+            printf("Invalid address.\n");
+        }
+    } else if (strcmp(line, "dd") == 0 || strncmp(line, "dd ", 3) == 0) {
+        DWORD addr = 0;
+        DWORD count = 16;
+        if (strcmp(line, "dd") == 0) {
+            if (g_dbgHasContext) {
+                addr = g_dbgCtx.Eip;
+            } else {
+                printf("No register context available.\n");
+            }
+        } else {
+            const char *p = line + 3;
+            while (*p && isspace((unsigned char)*p)) p++;
+            addr = strtoul(p, (char **)&p, 16);
+            while (*p && isspace((unsigned char)*p)) p++;
+            if (*p) {
+                count = strtoul(p, NULL, 10);
+            }
+        }
+        if (addr != 0) {
+            dump_memory_dd(addr, count);
+        } else if (strcmp(line, "dd") != 0) {
+            printf("Invalid address.\n");
+        }
+    } else if (strcmp(line, "uf") == 0 || strncmp(line, "uf ", 3) == 0) {
+        char sym[128];
+        DWORD addr = 0;
+        DWORD count = 10;
+        if (strcmp(line, "uf") == 0) {
+            if (g_dbgHasContext) {
+                addr = g_dbgCtx.Eip;
+            } else {
+                printf("No register context available.\n");
+            }
+        } else {
+            const char *p = line + 3;
+            int sidx = 0;
+            while (*p && isspace((unsigned char)*p)) p++;
+            while (*p && !isspace((unsigned char)*p) && sidx < 127) {
+                sym[sidx++] = *p++;
+            }
+            sym[sidx] = '\0';
+            while (*p && isspace((unsigned char)*p)) p++;
+            if (*p) {
+                count = strtoul(p, NULL, 10);
+            }
+            if (sidx > 0) {
+                addr = resolve_symbol_or_address(sym);
+            }
+        }
+        if (addr != 0) {
+            unassemble_range(addr, count, 0);
+        } else if (strcmp(line, "uf") != 0) {
+            printf("Invalid symbol or address.\n");
+        }
+    } else if (strncmp(line, "b ", 2) == 0) {
+        DWORD addr = strtoul(line + 2, NULL, 16);
+        if (addr != 0) {
+            wd_bp_add(addr);
+            cli_log("Breakpoint added at 0x%08lX", addr);
+        } else {
+            printf("Invalid address.\n");
+        }
+    } else if (strncmp(line, "d ", 2) == 0) {
+        DWORD addr = strtoul(line + 2, NULL, 16);
+        if (addr != 0) {
+            wd_bp_remove(addr);
+            cli_log("Breakpoint removed from 0x%08lX", addr);
+        } else {
+            printf("Invalid address.\n");
+        }
+    } else if (strcmp(line, "q") == 0) {
+        wd_stop_monitoring();
+    } else if (strncmp(line, "!analyze", 8) == 0 && (line[8] == '\0' || isspace((unsigned char)line[8]) || line[8] == '-')) {
+        int vb   = (strstr(line, "-v") || strstr(line, "--deep")) ? 1 : 0;
+        int deep = strstr(line, "--deep") ? 1 : 0;
+        if (!g_dbgHasContext) {
+            printf("No register context available — target must be paused.\n");
+        } else {
+            EXCEPTION_RECORD *erPtr = g_lastExceptionValid
+                                      ? &g_lastExceptionRecord : NULL;
+            wd_analyze_crash(wd_hTargetProc, &g_dbgCtx, erPtr,
+                             vb, deep);
+            cli_flush_events();
+        }
+    } else if (strncmp(line, "!srcpath", 8) == 0 || strncmp(line, "!sympath", 8) == 0 || strncmp(line, ".sympath", 8) == 0) {
+        const char *path = line + 8;
+        while (*path == ' ' || *path == '\t') path++;
+        /* Strip trailing whitespace/newline */
+        {
+            char *p = (char *)path + strlen(path) - 1;
+            while (p >= path && isspace((unsigned char)*p)) {
+                *p = '\0';
+                p--;
+            }
+        }
+        if (*path == '\0') {
+            printf("Symbol/Source search path: %s\n", wd_get_src_path());
+        } else {
+            wd_set_src_path(path);
+            printf("Symbol/Source search path set to: %s\n", wd_get_src_path());
+        }
+    } else {
+        printf("Unknown command.\n");
+    }
+}
+
+
+
 int main(int argc, char **argv)
 {
     int         i;
@@ -332,6 +525,9 @@ int main(int argc, char **argv)
     int         autoAnalyze = 0; /* -autoanalyze: auto !analyze -v on crash, then quit */
     int         stdinIsConsole = 0;
     char        cmdline[4096];
+    const char *controllerIp = NULL;
+    int         isAgent = 0;
+    int         controllerPort = 5000;
 
     printf("\n  WINDIAG v2.0 - Windows Diagnostic Tool (C89, Win2000+)\n\n");
 
@@ -365,6 +561,12 @@ int main(int argc, char **argv)
             pid = (DWORD)atol(argv[++i]);
         } else if (strcmp(argv[i], "-n") == 0 && i + 1 < argc) {
             procname = argv[++i];
+        } else if (strcmp(argv[i], "-controller") == 0 && i + 1 < argc) {
+            controllerIp = argv[++i];
+        } else if (strcmp(argv[i], "-agent") == 0) {
+            isAgent = 1;
+        } else if (strcmp(argv[i], "-port") == 0 && i + 1 < argc) {
+            controllerPort = atoi(argv[++i]);
         } else if (strcmp(argv[i], "-e") == 0 && i + 1 < argc) {
             int j;
             exepath = argv[++i];
@@ -399,6 +601,160 @@ int main(int argc, char **argv)
 
     wd_events_init();
     wd_events_set_notify_window(NULL); /* CLI polls manually, no window */
+
+    /* ── Agent Mode ────────────────────────────────────────────────────── */
+    if (isAgent) {
+        wd_net_init();
+        if (!wd_net_start_agent(controllerPort)) {
+            cli_log("Failed to start Agent listener.");
+            goto done;
+        }
+        cli_log("Agent listening on port %d... Press Ctrl+C to exit.", controllerPort);
+        
+        while (g_netRole == NET_ROLE_AGENT) {
+            Sleep(100);
+            cli_flush_events();
+        }
+        goto done;
+    }
+
+    /* ── Controller Mode ────────────────────────────────────────────────── */
+    if (controllerIp) {
+        wd_net_init();
+        if (!wd_net_start_controller(controllerIp, controllerPort)) {
+            cli_log("Failed to connect to Agent at %s:%d.", controllerIp, controllerPort);
+            goto done;
+        }
+        
+        cli_log("Connected to Agent. Remote session active.");
+        
+        /* Detect if stdin is a real console (not a pipe/redirect) */
+        {
+            DWORD mode;
+            HANDLE hStdin = GetStdHandle(STD_INPUT_HANDLE);
+            stdinIsConsole = (hStdin != INVALID_HANDLE_VALUE &&
+                              GetConsoleMode(hStdin, &mode));
+        }
+        
+        while (g_netConnected) {
+            Sleep(100);
+            cli_flush_events();
+            
+            if (g_netHasContext) {
+                /* Display Remote register state */
+                printf("\n============================================================\n");
+                printf("REMOTE REGISTERS:\n");
+                printf("EAX=%08lX EBX=%08lX ECX=%08lX EDX=%08lX\n",
+                       g_netDebugState.eax, g_netDebugState.ebx, g_netDebugState.ecx, g_netDebugState.edx);
+                printf("ESI=%08lX EDI=%08lX ESP=%08lX EBP=%08lX\n",
+                       g_netDebugState.esi, g_netDebugState.edi, g_netDebugState.esp, g_netDebugState.ebp);
+                printf("EIP=%08lX EFL=%08lX\n",
+                       g_netDebugState.eip, g_netDebugState.eflags);
+                
+                /* Disassembly view */
+                if (g_netDebugState.disasmCount > 0) {
+                    DWORD d;
+                    printf("\nREMOTE DISASSEMBLY:\n");
+                    for (d = 0; d < g_netDebugState.disasmCount; d++) {
+                        printf("%s\n", g_netDebugState.disasmLines[d]);
+                    }
+                }
+                
+                /* Stack view */
+                if (g_netDebugState.hasStack) {
+                    int s;
+                    printf("\nREMOTE STACK DUMP:\n");
+                    for (s = 0; s < 10; s++) {
+                        printf("ESP+%02X: %08lX\n", s * 4, g_netDebugState.stackVal[s]);
+                    }
+                }
+                
+                printf("\nRemote commands: [g] Go, [s] Step, [b <hex_addr>] Add BP, [d <hex_addr>] Del BP,\n");
+                printf("                 [!analyze] Crash analysis, [q] Disconnect\n");
+                printf("(windiag-remote) ");
+                fflush(stdout);
+                
+                {
+                    char line[128];
+                    if (fgets(line, sizeof(line), stdin)) {
+                        int len = (int)strlen(line);
+                        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
+                            line[--len] = '\0';
+                        }
+                        
+                        if (strcmp(line, "g") == 0) {
+                            wd_net_send_cmd(PKT_CMD_GO, NULL, 0);
+                            cli_log("Sent Go cmd...");
+                            g_netHasContext = FALSE;
+                        } else if (strcmp(line, "s") == 0) {
+                            wd_net_send_cmd(PKT_CMD_STEP, NULL, 0);
+                            cli_log("Sent Step cmd...");
+                            g_netHasContext = FALSE;
+                        } else if (strcmp(line, "q") == 0) {
+                            wd_net_stop();
+                        } else {
+                            /* Send raw command to execute on remote agent */
+                            wd_net_send_cmd(PKT_CMD_EXEC_DBG, line, strlen(line));
+                        }
+                    }
+                }
+            } else {
+                /* Target is running or not attached yet. Non-blocking keys. */
+                if (stdinIsConsole && _kbhit()) {
+                    int ch = _getch();
+                    if (ch == 'p' || ch == 'P') {
+                        cli_log("Requesting remote pause...");
+                        wd_net_send_cmd(PKT_CMD_PAUSE, NULL, 0);
+                    } else if (ch == 'l' || ch == 'L') {
+                        cli_log("Requesting remote process list...");
+                        wd_net_send_cmd(PKT_CMD_REQ_PROCS, NULL, 0);
+                    } else if (ch == 'e' || ch == 'E') {
+                        char cmd[260];
+                        printf("Enter remote command to run: ");
+                        fflush(stdout);
+                        if (fgets(cmd, sizeof(cmd), stdin)) {
+                            int len = (int)strlen(cmd);
+                            while (len > 0 && (cmd[len - 1] == '\n' || cmd[len - 1] == '\r')) {
+                                cmd[--len] = '\0';
+                            }
+                            if (cmd[0] != '\0') {
+                                wd_net_send_cmd(PKT_CMD_EXEC_DBG, cmd, strlen(cmd));
+                            }
+                        }
+                    } else if (ch == 'a' || ch == 'A') {
+                        char pidStr[32];
+                        DWORD rpid;
+                        printf("Enter remote PID to attach: ");
+                        fflush(stdout);
+                        if (fgets(pidStr, sizeof(pidStr), stdin)) {
+                            rpid = (DWORD)atol(pidStr);
+                            if (rpid > 0) {
+                                wd_net_send_cmd(PKT_CMD_ATTACH, &rpid, sizeof(rpid));
+                            }
+                        }
+                    } else if (ch == 'r' || ch == 'R') {
+                        char rpath[260];
+                        printf("Enter remote program to launch: ");
+                        fflush(stdout);
+                        if (fgets(rpath, sizeof(rpath), stdin)) {
+                            int len = (int)strlen(rpath);
+                            while (len > 0 && (rpath[len - 1] == '\n' || rpath[len - 1] == '\r')) {
+                                rpath[--len] = '\0';
+                            }
+                            if (rpath[0] != '\0') {
+                                wd_net_send_cmd(PKT_CMD_LAUNCH, rpath, strlen(rpath));
+                            }
+                        }
+                    } else if (ch == 'd' || ch == 'D') {
+                        wd_net_send_cmd(PKT_CMD_DETACH, NULL, 0);
+                    } else if (ch == 'q' || ch == 'Q') {
+                        wd_net_stop();
+                    }
+                }
+            }
+        }
+        goto done;
+    }
 
     /* ── Static compatibility scan mode: never launches anything ────── */
     if (checkpath) {
@@ -529,150 +885,7 @@ int main(int argc, char **argv)
                     line[--len] = '\0';
                 }
 
-                if (strcmp(line, "g") == 0) {
-                    g_debugAction = ACTION_GO;
-                    SetEvent(g_hDebugContinueEvent);
-                    while (wd_isPaused && wd_appState == APP_RUNNING) {
-                        Sleep(10);
-                    }
-                } else if (strcmp(line, "s") == 0) {
-                    g_debugAction = ACTION_STEP;
-                    SetEvent(g_hDebugContinueEvent);
-                    while (wd_isPaused && wd_appState == APP_RUNNING) {
-                        Sleep(10);
-                    }
-                } else if (strcmp(line, "r") == 0) {
-                    if (g_dbgHasContext) {
-                        printf("EAX=%08lX EBX=%08lX ECX=%08lX EDX=%08lX\n",
-                               g_dbgCtx.Eax, g_dbgCtx.Ebx, g_dbgCtx.Ecx, g_dbgCtx.Edx);
-                        printf("ESI=%08lX EDI=%08lX ESP=%08lX EBP=%08lX\n",
-                               g_dbgCtx.Esi, g_dbgCtx.Edi, g_dbgCtx.Esp, g_dbgCtx.Ebp);
-                        printf("EIP=%08lX EFL=%08lX\n",
-                               g_dbgCtx.Eip, g_dbgCtx.EFlags);
-                    } else {
-                        printf("No register context available.\n");
-                    }
-                } else if (strncmp(line, "m ", 2) == 0) {
-                    DWORD addr = 0;
-                    DWORD length = 64;
-                    char *p = line + 2;
-                    while (*p && isspace((unsigned char)*p)) p++;
-                    addr = strtoul(p, &p, 16);
-                    while (*p && isspace((unsigned char)*p)) p++;
-                    if (*p) {
-                        length = strtoul(p, NULL, 10);
-                    }
-                    if (addr != 0) {
-                        dump_memory(addr, length);
-                    } else {
-                        printf("Invalid address.\n");
-                    }
-                } else if (strcmp(line, "dd") == 0 || strncmp(line, "dd ", 3) == 0) {
-                    DWORD addr = 0;
-                    DWORD count = 16;
-                    if (strcmp(line, "dd") == 0) {
-                        if (g_dbgHasContext) {
-                            addr = g_dbgCtx.Eip;
-                        } else {
-                            printf("No register context available.\n");
-                        }
-                    } else {
-                        char *p = line + 3;
-                        while (*p && isspace((unsigned char)*p)) p++;
-                        addr = strtoul(p, &p, 16);
-                        while (*p && isspace((unsigned char)*p)) p++;
-                        if (*p) {
-                            count = strtoul(p, NULL, 10);
-                        }
-                    }
-                    if (addr != 0) {
-                        dump_memory_dd(addr, count);
-                    } else if (strcmp(line, "dd") != 0) {
-                        printf("Invalid address.\n");
-                    }
-                } else if (strcmp(line, "uf") == 0 || strncmp(line, "uf ", 3) == 0) {
-                    char sym[128];
-                    DWORD addr = 0;
-                    DWORD count = 10;
-                    if (strcmp(line, "uf") == 0) {
-                        if (g_dbgHasContext) {
-                            addr = g_dbgCtx.Eip;
-                        } else {
-                            printf("No register context available.\n");
-                        }
-                    } else {
-                        char *p = line + 3;
-                        int sidx = 0;
-                        while (*p && isspace((unsigned char)*p)) p++;
-                        while (*p && !isspace((unsigned char)*p) && sidx < 127) {
-                            sym[sidx++] = *p++;
-                        }
-                        sym[sidx] = '\0';
-                        while (*p && isspace((unsigned char)*p)) p++;
-                        if (*p) {
-                            count = strtoul(p, NULL, 10);
-                        }
-                        if (sidx > 0) {
-                            addr = resolve_symbol_or_address(sym);
-                        }
-                    }
-                    if (addr != 0) {
-                        unassemble_range(addr, count, 0);
-                    } else if (strcmp(line, "uf") != 0) {
-                        printf("Invalid symbol or address.\n");
-                    }
-                } else if (strncmp(line, "b ", 2) == 0) {
-                    DWORD addr = strtoul(line + 2, NULL, 16);
-                    if (addr != 0) {
-                        wd_bp_add(addr);
-                        cli_log("Breakpoint added at 0x%08lX", addr);
-                    } else {
-                        printf("Invalid address.\n");
-                    }
-                } else if (strncmp(line, "d ", 2) == 0) {
-                    DWORD addr = strtoul(line + 2, NULL, 16);
-                    if (addr != 0) {
-                        wd_bp_remove(addr);
-                        cli_log("Breakpoint removed from 0x%08lX", addr);
-                    } else {
-                        printf("Invalid address.\n");
-                    }
-                } else if (strcmp(line, "q") == 0) {
-                    wd_stop_monitoring();
-                } else if (strcmp(line, "!analyze") == 0 ||
-                           strcmp(line, "!analyze -v") == 0 ||
-                           strcmp(line, "!analyze --deep") == 0) {
-                    int vb   = (strstr(line, "-v") || strstr(line, "--deep")) ? 1 : 0;
-                    int deep = strstr(line, "--deep") ? 1 : 0;
-                    if (!g_dbgHasContext) {
-                        printf("No register context available — target must be paused.\n");
-                    } else {
-                        EXCEPTION_RECORD *erPtr = g_lastExceptionValid
-                                                  ? &g_lastExceptionRecord : NULL;
-                        wd_analyze_crash(wd_hTargetProc, &g_dbgCtx, erPtr,
-                                         vb, deep);
-                        cli_flush_events();
-                    }
-                } else if (strncmp(line, "!srcpath", 8) == 0) {
-                    const char *path = line + 8;
-                    while (*path == ' ' || *path == '\t') path++;
-                    /* Strip trailing whitespace/newline */
-                    {
-                        char *p = (char *)path + strlen(path) - 1;
-                        while (p >= path && isspace((unsigned char)*p)) {
-                            *p = '\0';
-                            p--;
-                        }
-                    }
-                    if (*path == '\0') {
-                        printf("Source search path: %s\n", wd_get_src_path());
-                    } else {
-                        wd_set_src_path(path);
-                        printf("Source search path set to: %s\n", wd_get_src_path());
-                    }
-                } else {
-                    printf("Unknown command.\n");
-                }
+                execute_gui_command(line);
             } else {
                 /* EOF on stdin — detach cleanly */
                 wd_stop_monitoring();

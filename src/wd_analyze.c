@@ -118,9 +118,49 @@ static void describe_memory_region(HANDLE hProc, DWORD addr, char *out, int outL
         (DWORD)mbi.RegionSize);
 }
 
+static int recursive_find_file(const char *searchDir, const char *targetFileName, char *outPath, int maxOut, int depth)
+{
+    WIN32_FIND_DATAA fd;
+    HANDLE hFind;
+    char pattern[MAX_PATH];
+
+    if (depth > 12) return 0; /* max recursion depth limit */
+
+    _snprintf(pattern, sizeof(pattern), "%s\\*", searchDir);
+    hFind = FindFirstFileA(pattern, &fd);
+    if (hFind == INVALID_HANDLE_VALUE) return 0;
+
+    do {
+        if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
+
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            char subDir[MAX_PATH];
+            _snprintf(subDir, sizeof(subDir), "%s\\%s", searchDir, fd.cFileName);
+            if (recursive_find_file(subDir, targetFileName, outPath, maxOut, depth + 1)) {
+                FindClose(hFind);
+                return 1;
+            }
+        } else {
+            if (_stricmp(fd.cFileName, targetFileName) == 0) {
+                _snprintf(outPath, maxOut, "%s\\%s", searchDir, fd.cFileName);
+                FindClose(hFind);
+                return 1;
+            }
+        }
+    } while (FindNextFileA(hFind, &fd));
+
+    FindClose(hFind);
+    return 0;
+}
+
 static int find_source_file(const char *origPath, const char *srcSearchPath, char *outPath, int maxOut)
 {
-    FILE *f = fopen(origPath, "r");
+    FILE *f;
+    const char *filename;
+    const char *p;
+
+    /* 1. Direct path check */
+    f = fopen(origPath, "r");
     if (f) {
         fclose(f);
         strncpy(outPath, origPath, maxOut - 1);
@@ -128,23 +168,28 @@ static int find_source_file(const char *origPath, const char *srcSearchPath, cha
         return 1;
     }
 
-    if (srcSearchPath && srcSearchPath[0] != '\0') {
-        const char *filename = origPath;
-        const char *p = origPath;
-        while (*p) {
-            if (*p == '\\' || *p == '/') filename = p + 1;
-            p++;
-        }
+    if (!srcSearchPath || srcSearchPath[0] == '\0') return 0;
 
-        _snprintf(outPath, maxOut, "%s\\%s", srcSearchPath, filename);
-        f = fopen(outPath, "r");
-        if (f) { fclose(f); return 1; }
-
-        _snprintf(outPath, maxOut, "%s\\src\\%s", srcSearchPath, filename);
-        f = fopen(outPath, "r");
-        if (f) { fclose(f); return 1; }
+    /* Extract filename from origPath */
+    filename = origPath;
+    p = origPath;
+    while (*p) {
+        if (*p == '\\' || *p == '/') filename = p + 1;
+        p++;
     }
-    return 0;
+
+    /* 2. Direct join check */
+    _snprintf(outPath, maxOut, "%s\\%s", srcSearchPath, filename);
+    f = fopen(outPath, "r");
+    if (f) { fclose(f); return 1; }
+
+    /* 3. Join with \src\ */
+    _snprintf(outPath, maxOut, "%s\\src\\%s", srcSearchPath, filename);
+    f = fopen(outPath, "r");
+    if (f) { fclose(f); return 1; }
+
+    /* 4. Recursive deep search inside srcSearchPath directory tree */
+    return recursive_find_file(srcSearchPath, filename, outPath, maxOut, 0);
 }
 
 static void wd_display_source_code(const char *filePath, DWORD lineNum)
