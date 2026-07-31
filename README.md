@@ -22,6 +22,10 @@ The GUI front end (`windiag_gui.exe`) features a custom, high-fidelity dark-mode
 
 *   **Retro Phosphor GUI Front End (`windiag_gui.exe`):** Features custom rendering, interactive process lists, a scrollable event log terminal, and visual scanlines.
 *   **Command Line Front End (`windiag.exe`):** A robust CLI for headless environments or scripting.
+*   **Remote Network Debugging Architecture (`wd_network.c`):**
+    *   Supports dual operational modes: **Agent Mode** (runs on remote target machines/VMs) and **Controller Mode** (runs on host).
+    *   Streams live process lists, real-time debug events, CPU register states, stack values, and disassembled instruction lines over TCP (`WDNE` wire protocol).
+    *   Allows remote process attaching, launching, setting/clearing software breakpoints, single-stepping, and crash analysis over network connections.
 *   **Static Compatibility Scanner (`wd_compat.c`):** 
     *   Inspects any PE binary (`.exe`/`.dll`) *without executing it* to determine compatibility.
     *   Reads PE headers directly from disk (memory-mapped, read-only).
@@ -51,6 +55,7 @@ include/
   wd_backend.h   - Exception table mapping, module tracking, and PE probing
   wd_events.h    - Thread-safe event ring buffer interface
   wd_debug.h     - Debug loop definitions (Attach, Launch, Monitor)
+  wd_network.h   - Remote socket debugging protocol & agent/controller types
   wd_compat.h    - Static compatibility scanner definitions
   wd_apichk.h    - API integrity checker definitions
   wd_history.h   - Process event history definitions
@@ -59,6 +64,7 @@ src/
   wd_backend.c   - Exception decoding and module/symbol resolution
   wd_events.c    - Event queue ring-buffer implementation
   wd_debug.c     - Active Win32 debugging and event monitor loop
+  wd_network.c   - Remote Agent / Controller TCP socket debugging engine
   wd_compat.c    - Static PE header parsing & import verification
   wd_apichk.c    - Target process API memory scanning for hooks
   wd_disasm.c    - X86/x64 instruction disassembler helper
@@ -224,6 +230,13 @@ The multithreaded test suite (`wd_test_multithread.exe`) has been enhanced with 
 ### 7. Modern PE Disassembly & Deep Trap Analysis (Supermium / Chromium v144 Trace)
 *   **Enhancement**: Validated WinDiag's deep exception analyzer on modern extended PE binaries (`chrome.dll` v144).
 *   **Results**: Successfully traced hardware `UD2` (`0F 0B` `ILLEGAL_INSTRUCTION`) assertion traps down to exact source files (`base::File::DoInitialize` in `base/files/file_win.cc` invoked by `GetBucketsForStorageKey`), and secondary handle write access violations in `sql::Statement` (`sql/statement.cc`).
+
+### 8. Remote Network Debugging & Multi-System Agent Protocol (`wd_network.c`)
+*   **Architecture**: Added a lightweight, custom TCP socket protocol (`WDNE`) supporting remote debugging across VMs and network-connected machines.
+*   **Features**:
+    *   **Agent Mode**: Runs headless on target VMs/legacy OS instances to monitor process execution, capture crashes, and execute remote debugger commands.
+    *   **Controller Mode**: Connects from developer host machine to control remote debugging sessions in real time.
+    *   **Data Streaming**: Streams active process lists, event logs, CPU register frames, stack contents, and disassembled instructions over low-latency socket connections.
 
 Builds are clean under standard compiler configurations (MSVC `/Od /Oy- /Zi` and MinGW `make`).
 
