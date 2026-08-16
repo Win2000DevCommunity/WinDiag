@@ -243,13 +243,18 @@ The multithreaded test suite (`wd_test_multithread.exe`) has been enhanced with 
 
 ### 9. Smart Memory & Unicode String Inspection (`du` / `da`) & Live Supermium Trace
 *   **Enhancement**: Added `du` (dump wide-character Unicode string) and `da` (dump ASCII string) memory commands to WinDiag GUI. When paused at an API call without specifying an address, `du` automatically inspects the 1st parameter on stack (`[ESP+4]`) to dereference live Unicode file paths.
-*   **Real-World Supermium Validation**: Successfully captured live `CreateFileW` arguments at `chrome.dll+0x8CA6FD` (`base::File::DoInitialize` in `base/files/file_win.cc`) on Windows 2000:
+*   **Real-World Supermium Validation**: Captured live `CreateFileW` entry and post-return register frames at `chrome.dll+0x8CA6FD` (`base::File::DoInitialize` in `base/files/file_win.cc`) on Windows 2000:
     ```text
     >> Paused at 0x7C58C275  KERNEL32.dll!CreateFileW
        EAX=076AF850 EBX=00000000 ECX=C0010000 EDX=00000000
        ESI=00000000 EDI=3EDD9A00 ESP=076AF750 EBP=076AF7E8
     [STRING WIDE] 0x3EDD9A00: "C:\Documents and Settings\WIN2000\Application Data\Supermium\User Data\Default\daf8928d-f510-449a-90b0-185af7341b3d.tmp"
+
+    >> Paused at 0x128CA6FD  chrome.dll+0x8CA6FD (return from CreateFileW)
+       EAX: 0000247C  EBX: 00000000  ECX: 00000000  EDX: 00000062
+       ESI: 00000000  EDI: 0000247C  ESP: 076AF770  EBP: 076AF7E8
     ```
+*   **Trace Insights**: Proved `CreateFileW` succeeds with valid handle `0x247C`. Execution advances to `0x128CA701` (`cmp [ebx], eax`), where internal `base::File` object handle state validation fails, branching to `UD2` (`0F 0B`) at `0x128CB10A` and terminating worker threads with `0xFFFF7001` (`CHROME_RESULT_CODE_SYSTEM_EXIT`).
 
 Builds are clean under standard compiler configurations (MSVC `/Od /Oy- /Zi` and MinGW `make`).
 
