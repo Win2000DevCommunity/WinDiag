@@ -1363,14 +1363,23 @@ void execute_gui_command(const char *cmd)
         if (wd_appState == APP_RUNNING || wd_hTargetProc != NULL) {
             DWORD addr = 0;
             if (strcmp(line, "du") == 0) {
-                if (g_dbgHasContext) addr = g_dbgCtx.Edi ? g_dbgCtx.Edi : g_dbgCtx.Eax;
+                if (g_dbgHasContext) {
+                    DWORD p1 = 0;
+                    if (ReadProcessMemory(wd_hTargetProc, (LPCVOID)(g_dbgCtx.Esp + 4), &p1, 4, NULL) && p1 >= 0x00010000 && p1 < 0x7FFF0000) {
+                        addr = p1;
+                    } else if (g_dbgCtx.Edi >= 0x00010000 && g_dbgCtx.Edi < 0x7FFF0000) {
+                        addr = g_dbgCtx.Edi;
+                    } else {
+                        addr = g_dbgCtx.Eax;
+                    }
+                }
             } else {
                 char *p = line + 3;
                 while (*p && isspace((unsigned char)*p)) p++;
                 addr = strtoul(p, NULL, 16);
             }
             if (addr != 0) dump_string_gui(addr, 1);
-            else wd_push_event(EVT_WARN, "Invalid address or EDI register empty.");
+            else wd_push_event(EVT_WARN, "Invalid address or empty pointer.");
         } else {
             wd_push_event(EVT_WARN, "No debug target running.");
         }
@@ -1378,14 +1387,23 @@ void execute_gui_command(const char *cmd)
         if (wd_appState == APP_RUNNING || wd_hTargetProc != NULL) {
             DWORD addr = 0;
             if (strcmp(line, "da") == 0) {
-                if (g_dbgHasContext) addr = g_dbgCtx.Edi ? g_dbgCtx.Edi : g_dbgCtx.Eax;
+                if (g_dbgHasContext) {
+                    DWORD p1 = 0;
+                    if (ReadProcessMemory(wd_hTargetProc, (LPCVOID)(g_dbgCtx.Esp + 4), &p1, 4, NULL) && p1 >= 0x00010000 && p1 < 0x7FFF0000) {
+                        addr = p1;
+                    } else if (g_dbgCtx.Edi >= 0x00010000 && g_dbgCtx.Edi < 0x7FFF0000) {
+                        addr = g_dbgCtx.Edi;
+                    } else {
+                        addr = g_dbgCtx.Eax;
+                    }
+                }
             } else {
                 char *p = line + 3;
                 while (*p && isspace((unsigned char)*p)) p++;
                 addr = strtoul(p, NULL, 16);
             }
             if (addr != 0) dump_string_gui(addr, 0);
-            else wd_push_event(EVT_WARN, "Invalid address or EDI register empty.");
+            else wd_push_event(EVT_WARN, "Invalid address or empty pointer.");
         } else {
             wd_push_event(EVT_WARN, "No debug target running.");
         }
