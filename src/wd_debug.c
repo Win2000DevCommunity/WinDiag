@@ -1245,11 +1245,35 @@ int wd_start_monitoring_launch(const char *cmdline)
 void wd_stop_monitoring(void)
 {
     if (wd_appState == APP_RUNNING) {
+        /* Restore software breakpoints before detaching */
+        wd_bp_clear_all();
+
+        /* Ensure debug thread resumes execution if paused */
+        g_debugAction = ACTION_GO;
+        wd_isPaused = 0;
+        if (g_hDebugContinueEvent) {
+            SetEvent(g_hDebugContinueEvent);
+        }
+
         if (!wd_launched) {
             typedef BOOL (WINAPI *PFN_DAP)(DWORD);
             PFN_DAP fn = (PFN_DAP)GetProcAddress(GetModuleHandleA("kernel32.dll"),
                                                   "DebugActiveProcessStop");
-            if (fn && wd_targetPid != 0) fn(wd_targetPid);
+            if (fn && wd_targetPid != 0) {
+                fn(wd_targetPid);
+            } else if (wd_hTargetProc) {
+                /* Fallback for Windows 2000 / XP RTM where DebugActiveProcessStop is missing:
+                   Clear ProcessDebugPort (Class 7) using ntdll!NtSetInformationProcess */
+                typedef LONG (NTAPI *PFN_NtSetInformationProcess)(HANDLE, ULONG, PVOID, ULONG);
+                HMODULE hNtDll = GetModuleHandleA("ntdll.dll");
+                if (hNtDll) {
+                    PFN_NtSetInformationProcess pfnSetInfo = (PFN_NtSetInformationProcess)GetProcAddress(hNtDll, "NtSetInformationProcess");
+                    if (pfnSetInfo) {
+                        HANDLE hDebugPort = NULL;
+                        pfnSetInfo(wd_hTargetProc, 7 /* ProcessDebugPort */, &hDebugPort, sizeof(HANDLE));
+                    }
+                }
+            }
         } else {
             if (wd_hTargetProc) TerminateProcess(wd_hTargetProc, 0);
         }
