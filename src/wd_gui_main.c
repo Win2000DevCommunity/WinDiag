@@ -1206,6 +1206,45 @@ static void dump_memory_dd_gui(DWORD addr, DWORD count)
     free(buf);
 }
 
+static void dump_string_gui(DWORD addr, int isUnicode)
+{
+    if (!wd_hTargetProc || addr == 0) {
+        wd_push_event(EVT_WARN, "Invalid address or target process not active.");
+        return;
+    }
+
+    if (isUnicode) {
+        WCHAR wbuf[256];
+        char  strBuf[512];
+        SIZE_T bytesRead = 0;
+        memset(wbuf, 0, sizeof(wbuf));
+        if (ReadProcessMemory(wd_hTargetProc, (LPCVOID)addr, wbuf, sizeof(wbuf) - 2, &bytesRead) && bytesRead > 0) {
+            wbuf[255] = 0;
+            if (WideCharToMultiByte(CP_ACP, 0, wbuf, -1, strBuf, sizeof(strBuf) - 1, NULL, NULL) > 0) {
+                char msg[600];
+                _snprintf(msg, sizeof(msg), "[STRING WIDE] 0x%08lX: \"%s\"", addr, strBuf);
+                wd_push_event(EVT_INFO, msg);
+            } else {
+                wd_push_event(EVT_WARN, "Failed to convert Unicode string.");
+            }
+        } else {
+            wd_push_event(EVT_WARN, "Failed to read memory at address.");
+        }
+    } else {
+        char abuf[256];
+        SIZE_T bytesRead = 0;
+        memset(abuf, 0, sizeof(abuf));
+        if (ReadProcessMemory(wd_hTargetProc, (LPCVOID)addr, abuf, sizeof(abuf) - 1, &bytesRead) && bytesRead > 0) {
+            char msg[350];
+            abuf[255] = 0;
+            _snprintf(msg, sizeof(msg), "[STRING ASCII] 0x%08lX: \"%s\"", addr, abuf);
+            wd_push_event(EVT_INFO, msg);
+        } else {
+            wd_push_event(EVT_WARN, "Failed to read memory at address.");
+        }
+    }
+}
+
 void wd_net_send_visible_history(void)
 {
     int i;
@@ -1317,6 +1356,36 @@ void execute_gui_command(const char *cmd)
             } else {
                 wd_push_event(EVT_WARN, "Invalid memory address.");
             }
+        } else {
+            wd_push_event(EVT_WARN, "No debug target running.");
+        }
+    } else if (strcmp(line, "du") == 0 || strncmp(line, "du ", 3) == 0) {
+        if (wd_appState == APP_RUNNING || wd_hTargetProc != NULL) {
+            DWORD addr = 0;
+            if (strcmp(line, "du") == 0) {
+                if (g_dbgHasContext) addr = g_dbgCtx.Edi ? g_dbgCtx.Edi : g_dbgCtx.Eax;
+            } else {
+                char *p = line + 3;
+                while (*p && isspace((unsigned char)*p)) p++;
+                addr = strtoul(p, NULL, 16);
+            }
+            if (addr != 0) dump_string_gui(addr, 1);
+            else wd_push_event(EVT_WARN, "Invalid address or EDI register empty.");
+        } else {
+            wd_push_event(EVT_WARN, "No debug target running.");
+        }
+    } else if (strcmp(line, "da") == 0 || strncmp(line, "da ", 3) == 0) {
+        if (wd_appState == APP_RUNNING || wd_hTargetProc != NULL) {
+            DWORD addr = 0;
+            if (strcmp(line, "da") == 0) {
+                if (g_dbgHasContext) addr = g_dbgCtx.Edi ? g_dbgCtx.Edi : g_dbgCtx.Eax;
+            } else {
+                char *p = line + 3;
+                while (*p && isspace((unsigned char)*p)) p++;
+                addr = strtoul(p, NULL, 16);
+            }
+            if (addr != 0) dump_string_gui(addr, 0);
+            else wd_push_event(EVT_WARN, "Invalid address or EDI register empty.");
         } else {
             wd_push_event(EVT_WARN, "No debug target running.");
         }
@@ -1439,7 +1508,7 @@ void execute_gui_command(const char *cmd)
             wd_push_event(EVT_INFO, buf);
         }
     } else {
-        wd_push_event(EVT_WARN, "Unknown GUI command. Supported: g, s, r, m, dd, uf, b, d, !analyze, !analyze -v, !analyze --deep, !srcpath, !sympath");
+        wd_push_event(EVT_WARN, "Unknown GUI command. Supported: g, s, r, m, dd, du, da, uf, b, d, !analyze, !analyze -v, !analyze --deep, !srcpath, !sympath");
     }
 }
 
