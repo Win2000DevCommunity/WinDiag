@@ -138,6 +138,9 @@ When actively debugging or monitoring a process (after attaching or launching), 
 | :--- | :--- | :--- |
 | `b <address>` | Add software breakpoint at the hexadecimal address | `b 00401234` |
 | `d <address>` | Delete/remove breakpoint at the hexadecimal address | `d 00401234` |
+| `dd [address] [count]` | Dump memory bytes/DWORDs from address or EIP | `dd 00401234 16` |
+| `du [address]` | Dump wide-character (Unicode) string from address or `[ESP+4]` | `du 0D4E9080` or `du` |
+| `da [address]` | Dump ASCII string from address or `[ESP+4]` | `da 0D4E9080` or `da` |
 | `u <address> [count]` | Unassemble (disassemble) instructions at address | `u 00401234 5` |
 | `g` | Resume execution ("Go") | `g` |
 | `s` | Step a single instruction | `s` |
@@ -237,6 +240,16 @@ The multithreaded test suite (`wd_test_multithread.exe`) has been enhanced with 
     *   **Agent Mode**: Runs headless on target VMs/legacy OS instances to monitor process execution, capture crashes, and execute remote debugger commands.
     *   **Controller Mode**: Connects from developer host machine to control remote debugging sessions in real time.
     *   **Data Streaming**: Streams active process lists, event logs, CPU register frames, stack contents, and disassembled instructions over low-latency socket connections.
+
+### 9. Smart Memory & Unicode String Inspection (`du` / `da`) & Live Supermium Trace
+*   **Enhancement**: Added `du` (dump wide-character Unicode string) and `da` (dump ASCII string) memory commands to WinDiag GUI. When paused at an API call without specifying an address, `du` automatically inspects the 1st parameter on stack (`[ESP+4]`) to dereference live Unicode file paths.
+*   **Real-World Supermium Validation**: Successfully captured live `CreateFileW` arguments at `chrome.dll+0x8CA6FD` (`base::File::DoInitialize` in `base/files/file_win.cc`) on Windows 2000:
+    ```text
+    >> Paused at 0x7C58C275  KERNEL32.dll!CreateFileW
+       EAX=076AF850 EBX=00000000 ECX=C0010000 EDX=00000000
+       ESI=00000000 EDI=3EDD9A00 ESP=076AF750 EBP=076AF7E8
+    [STRING WIDE] 0x3EDD9A00: "C:\Documents and Settings\WIN2000\Application Data\Supermium\User Data\Default\daf8928d-f510-449a-90b0-185af7341b3d.tmp"
+    ```
 
 Builds are clean under standard compiler configurations (MSVC `/Od /Oy- /Zi` and MinGW `make`).
 
